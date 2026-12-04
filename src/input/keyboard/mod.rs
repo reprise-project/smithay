@@ -236,6 +236,8 @@ impl KeyboardSource {
 pub(crate) struct KbdInternal<D: SeatHandler> {
     pub(crate) focus: Option<(<D as SeatHandler>::KeyboardFocus, Serial)>,
     pending_focus: Option<<D as SeatHandler>::KeyboardFocus>,
+    /// Set by [`KeyboardHandle::withhold`]: `focus` stays the focus but is sent nothing.
+    pub(crate) withheld: bool,
     pub(crate) pressed_keys: HashSet<Keycode>,
     pub(crate) key_sources: HashMap<Keycode, HashMap<KeyboardSource, Instant>>,
     pub(crate) forwarded_pressed_keys: HashSet<Keycode>,
@@ -253,6 +255,7 @@ impl<D: SeatHandler> fmt::Debug for KbdInternal<D> {
         f.debug_struct("KbdInternal")
             .field("focus", &self.focus)
             .field("pending_focus", &self.pending_focus)
+            .field("withheld", &self.withheld)
             .field("pressed_keys", &self.pressed_keys)
             .field("forwarded_pressed_keys", &self.forwarded_pressed_keys)
             .field("mods_state", &self.mods_state)
@@ -293,6 +296,7 @@ impl<D: SeatHandler + 'static> KbdInternal<D> {
         Ok(KbdInternal {
             focus: None,
             pending_focus: None,
+            withheld: false,
             pressed_keys: HashSet::new(),
             key_sources: HashMap::new(),
             forwarded_pressed_keys: HashSet::new(),
@@ -413,6 +417,14 @@ impl<D: SeatHandler + 'static> KbdInternal<D> {
                 .collect(),
             self.mods_state,
         )
+    }
+
+    /// The focus events are sent to: none while the focus is withheld.
+    pub(crate) fn hearing_focus(&mut self) -> Option<&mut <D as SeatHandler>::KeyboardFocus> {
+        if self.withheld {
+            return None;
+        }
+        self.focus.as_mut().map(|(focus, _)| focus)
     }
 }
 
@@ -917,7 +929,7 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
         drop(xkb);
 
         let mods = internal.mods_state;
-        let focus = internal.focus.as_mut().map(|(focus, _)| focus);
+        let focus = internal.hearing_focus();
 
         #[cfg(not(feature = "wayland_frontend"))]
         if let Some(focus) = focus.as_ref() {
@@ -1024,9 +1036,10 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
             let result = callback(state);
 
             if mods_changed {
-                if let Some((focus, _)) = internal.focus.as_mut() {
+                let mods = internal.mods_state;
+                if let Some(focus) = internal.hearing_focus() {
                     let seat = self.get_seat(data);
-                    focus.modifiers(&seat, data, internal.mods_state, SERIAL_COUNTER.next_serial());
+                    focus.modifiers(&seat, data, mods, SERIAL_COUNTER.next_serial());
                 };
             }
 
@@ -1450,9 +1463,10 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
     pub fn advertise_modifier_state(&self, data: &mut D) {
         let internal = &mut *self.arc.internal.lock().unwrap();
 
-        if let Some((focus, _)) = internal.focus.as_mut() {
+        let mods = internal.mods_state;
+        if let Some(focus) = internal.hearing_focus() {
             let seat = self.get_seat(data);
-            focus.modifiers(&seat, data, internal.mods_state, SERIAL_COUNTER.next_serial());
+            focus.modifiers(&seat, data, mods, SERIAL_COUNTER.next_serial());
         };
     }
 
@@ -1464,6 +1478,58 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
     /// Check if keyboard has focus
     pub fn is_focused(&self) -> bool {
         self.arc.internal.lock().unwrap().focus.is_some()
+    }
+
+    /// Withhold the keyboard from its focus while the compositor takes the keys itself.
+    ///
+    /// The focus is sent [`KeyboardTarget::leave`] but stays the focus: [`current_focus`]
+    /// and [`set_focus`] work as before, while no key, modifiers or enter reaches any target
+    /// until [`restore`] is called. Does nothing if the focus is already withheld.
+    ///
+    /// [`current_focus`]: KeyboardHandle::current_focus
+    /// [`set_focus`]: KeyboardHandle::set_focus
+    /// [`restore`]: KeyboardHandle::restore
+    pub fn withhold(&self, data: &mut D, serial: Serial) {
+        let focus = {
+            let mut inner = self.arc.internal.lock().unwrap();
+            if std::mem::replace(&mut inner.withheld, true) {
+                return;
+            }
+            inner.focus.as_ref().map(|(focus, _)| focus.clone())
+        };
+        if let Some(focus) = focus {
+            let seat = self.get_seat(data);
+            focus.leave(&seat, data, serial);
+        }
+    }
+
+    /// End [`withhold`](KeyboardHandle::withhold): the focus is sent
+    /// [`KeyboardTarget::enter`] with no pressed keys, then the current modifiers, and
+    /// [`SeatHandler::focus_changed`] is called. Does nothing unless the focus is withheld.
+    pub fn restore(&self, data: &mut D, serial: Serial) {
+        let (focus, mods) = {
+            let mut inner = self.arc.internal.lock().unwrap();
+            if !std::mem::take(&mut inner.withheld) {
+                return;
+            }
+            if inner.focus.as_ref().is_some_and(|(focus, _)| !focus.alive()) {
+                inner.focus = None;
+            }
+            let Some((focus, entered)) = inner.focus.as_mut() else {
+                return;
+            };
+            *entered = serial;
+            (focus.clone(), inner.mods_state)
+        };
+        let seat = self.get_seat(data);
+        focus.enter(&seat, data, Vec::new(), serial);
+        focus.modifiers(&seat, data, mods, serial);
+        data.focus_changed(&seat, Some(&focus));
+    }
+
+    /// Whether the focus is withheld ([`withhold`](KeyboardHandle::withhold)).
+    pub fn is_withheld(&self) -> bool {
+        self.arc.internal.lock().unwrap().withheld
     }
 
     /// Change the repeat info configured for this keyboard
@@ -1569,7 +1635,7 @@ where
 
         let seat = self.get_seat(data);
         let mut guard = self.arc.internal.lock().unwrap();
-        if guard.focus.is_none() {
+        if guard.hearing_focus().is_none() {
             return;
         }
         let seat_mods = guard.mods_state;
@@ -1708,6 +1774,9 @@ impl<D: SeatHandler + 'static> KeyboardInnerHandle<'_, D> {
         let mut inner = self.inner.lock().unwrap();
         let inner = &mut *inner;
 
+        if inner.withheld {
+            return;
+        }
         let (focus, _) = match inner.focus.as_mut() {
             Some(focus) => focus,
             None => return,
@@ -1774,6 +1843,12 @@ impl<D: SeatHandler + 'static> KeyboardInnerHandle<'_, D> {
         serial: Serial,
     ) {
         let mut inner = self.inner.lock().unwrap();
+        if inner.withheld {
+            // The old focus heard its leave when the focus was withheld; the new one hears its
+            // enter on restore.
+            inner.focus = focus.map(|focus| (focus, serial));
+            return;
+        }
         if let Some(focus) = focus {
             let old_focus = inner.focus.replace((focus.clone(), serial));
             match (focus, old_focus) {
@@ -1944,5 +2019,226 @@ mod stale_hold_tests {
         k.key_input_at(b, shift, KeyState::Pressed, t1);
         k.key_input_at(b, shift, KeyState::Released, t1);
         assert!(!k.mods_state.shift);
+    }
+}
+
+#[cfg(test)]
+mod withhold_tests {
+    use super::*;
+    use crate::input::SeatState;
+    use crate::input::pointer::*;
+    use crate::input::touch::{DownEvent, FrameMarker, OrientationEvent, ShapeEvent, TouchTarget, UpEvent};
+
+    type Log = Arc<Mutex<Vec<String>>>;
+
+    /// A target that writes every keyboard event it hears into the shared log.
+    #[derive(Debug, Clone)]
+    struct T(&'static str, Log);
+    impl PartialEq for T {
+        fn eq(&self, other: &Self) -> bool {
+            self.0 == other.0
+        }
+    }
+    impl T {
+        fn log(&self, event: String) {
+            self.1.lock().unwrap().push(format!("{} {event}", self.0));
+        }
+    }
+    impl IsAlive for T {
+        fn alive(&self) -> bool {
+            true
+        }
+    }
+    impl PointerTarget<H> for T {
+        fn enter(&self, _: &Seat<H>, _: &mut H, _: &MotionEvent) {}
+        fn motion(&self, _: &Seat<H>, _: &mut H, _: &MotionEvent) {}
+        fn relative_motion(&self, _: &Seat<H>, _: &mut H, _: &RelativeMotionEvent) {}
+        fn button(&self, _: &Seat<H>, _: &mut H, _: &ButtonEvent) {}
+        fn axis(&self, _: &Seat<H>, _: &mut H, _: AxisFrame) {}
+        fn frame(&self, _: &Seat<H>, _: &mut H) {}
+        fn leave(&self, _: &Seat<H>, _: &mut H, _: Serial, _: InputTime) {}
+        fn gesture_swipe_begin(&self, _: &Seat<H>, _: &mut H, _: &GestureSwipeBeginEvent) {}
+        fn gesture_swipe_update(&self, _: &Seat<H>, _: &mut H, _: &GestureSwipeUpdateEvent) {}
+        fn gesture_swipe_end(&self, _: &Seat<H>, _: &mut H, _: &GestureSwipeEndEvent) {}
+        fn gesture_pinch_begin(&self, _: &Seat<H>, _: &mut H, _: &GesturePinchBeginEvent) {}
+        fn gesture_pinch_update(&self, _: &Seat<H>, _: &mut H, _: &GesturePinchUpdateEvent) {}
+        fn gesture_pinch_end(&self, _: &Seat<H>, _: &mut H, _: &GesturePinchEndEvent) {}
+        fn gesture_hold_begin(&self, _: &Seat<H>, _: &mut H, _: &GestureHoldBeginEvent) {}
+        fn gesture_hold_end(&self, _: &Seat<H>, _: &mut H, _: &GestureHoldEndEvent) {}
+    }
+    impl KeyboardTarget<H> for T {
+        fn enter(&self, _: &Seat<H>, _: &mut H, keys: Vec<KeysymHandle<'_>>, _: Serial) {
+            self.log(format!("enter {}", keys.len()));
+        }
+        fn leave(&self, _: &Seat<H>, _: &mut H, _: Serial) {
+            self.log("leave".into());
+        }
+        fn key(
+            &self,
+            _: &Seat<H>,
+            _: &mut H,
+            key: KeysymHandle<'_>,
+            state: KeyState,
+            _: Serial,
+            _: InputTime,
+        ) {
+            self.log(format!("key {} {state:?}", key.raw_code().raw()));
+        }
+        fn modifiers(&self, _: &Seat<H>, _: &mut H, mods: ModifiersState, _: Serial) {
+            self.log(format!("modifiers alt={}", mods.alt));
+        }
+    }
+    impl TouchTarget<H> for T {
+        fn down(&self, _: &Seat<H>, _: &mut H, _: &DownEvent) {}
+        fn up(&self, _: &Seat<H>, _: &mut H, _: &UpEvent) {}
+        fn motion(&self, _: &Seat<H>, _: &mut H, _: &crate::input::touch::MotionEvent) {}
+        fn frame(&self, _: &Seat<H>, _: &mut H, _: FrameMarker) {}
+        fn cancel(&self, _: &Seat<H>, _: &mut H, _: FrameMarker) {}
+        fn shape(&self, _: &Seat<H>, _: &mut H, _: &ShapeEvent) {}
+        fn orientation(&self, _: &Seat<H>, _: &mut H, _: &OrientationEvent) {}
+        fn last_frame(&self, _: &Seat<H>, _: &mut H) -> Option<FrameMarker> {
+            None
+        }
+    }
+
+    struct H(SeatState<H>, Log);
+    impl SeatHandler for H {
+        type KeyboardFocus = T;
+        type PointerFocus = T;
+        type TouchFocus = T;
+        fn seat_state(&mut self) -> &mut SeatState<Self> {
+            &mut self.0
+        }
+        fn focus_changed(&mut self, _: &Seat<Self>, focused: Option<&T>) {
+            let name = focused.map_or("none", |t| t.0);
+            self.1.lock().unwrap().push(format!("focus_changed {name}"));
+        }
+    }
+
+    const ALT: u32 = 56 + 8;
+    const TAB: u32 = 15 + 8;
+    const A: u32 = 30 + 8;
+
+    fn setup() -> (H, KeyboardHandle<H>, Log) {
+        let log = Log::default();
+        let mut h = H(SeatState::new(), log.clone());
+        let mut seat = h.0.new_seat("seat");
+        let kbd = seat.add_keyboard(XkbConfig::default(), 600, 25).unwrap();
+        (h, kbd, log)
+    }
+
+    fn target(name: &'static str, log: &Log) -> T {
+        T(name, log.clone())
+    }
+
+    fn press(h: &mut H, kbd: &KeyboardHandle<H>, code: u32, state: KeyState) {
+        let serial = SERIAL_COUNTER.next_serial();
+        kbd.input::<(), _>(
+            h,
+            Keycode::new(code),
+            state,
+            serial,
+            InputTime::now(),
+            |_, _, _| FilterResult::Forward,
+        );
+    }
+
+    fn take(log: &Log) -> Vec<String> {
+        std::mem::take(&mut *log.lock().unwrap())
+    }
+
+    #[test]
+    fn withhold_leaves_and_keeps_the_focus() {
+        let (mut h, kbd, log) = setup();
+        kbd.set_focus(&mut h, Some(target("a", &log)), SERIAL_COUNTER.next_serial());
+        take(&log);
+        kbd.withhold(&mut h, SERIAL_COUNTER.next_serial());
+        assert_eq!(take(&log), ["a leave"]);
+        assert_eq!(kbd.current_focus(), Some(target("a", &log)));
+        assert!(kbd.is_withheld());
+        kbd.withhold(&mut h, SERIAL_COUNTER.next_serial());
+        assert_eq!(
+            take(&log),
+            Vec::<String>::new(),
+            "a second withhold sends nothing"
+        );
+    }
+
+    #[test]
+    fn a_withheld_focus_hears_no_key_or_modifiers() {
+        let (mut h, kbd, log) = setup();
+        kbd.set_focus(&mut h, Some(target("a", &log)), SERIAL_COUNTER.next_serial());
+        kbd.withhold(&mut h, SERIAL_COUNTER.next_serial());
+        take(&log);
+        press(&mut h, &kbd, ALT, KeyState::Pressed);
+        press(&mut h, &kbd, A, KeyState::Pressed);
+        press(&mut h, &kbd, A, KeyState::Released);
+        press(&mut h, &kbd, ALT, KeyState::Released);
+        kbd.advertise_modifier_state(&mut h);
+        assert_eq!(take(&log), Vec::<String>::new());
+    }
+
+    #[test]
+    fn restore_enters_with_no_keys_and_alt_up_after_alt_tab() {
+        let (mut h, kbd, log) = setup();
+        kbd.set_focus(&mut h, Some(target("a", &log)), SERIAL_COUNTER.next_serial());
+        press(&mut h, &kbd, ALT, KeyState::Pressed);
+        take(&log);
+        // Tab opens the switcher: the compositor withholds the keys, then Alt's release closes it.
+        kbd.withhold(&mut h, SERIAL_COUNTER.next_serial());
+        press(&mut h, &kbd, TAB, KeyState::Pressed);
+        press(&mut h, &kbd, TAB, KeyState::Released);
+        press(&mut h, &kbd, ALT, KeyState::Released);
+        kbd.restore(&mut h, SERIAL_COUNTER.next_serial());
+        assert_eq!(
+            take(&log),
+            ["a leave", "a enter 0", "a modifiers alt=false", "focus_changed a"]
+        );
+        assert!(!kbd.is_withheld());
+        press(&mut h, &kbd, A, KeyState::Pressed);
+        assert_eq!(take(&log), [format!("a key {A} Pressed")]);
+    }
+
+    #[test]
+    fn restore_sends_a_modifier_still_held() {
+        let (mut h, kbd, log) = setup();
+        kbd.set_focus(&mut h, Some(target("a", &log)), SERIAL_COUNTER.next_serial());
+        kbd.withhold(&mut h, SERIAL_COUNTER.next_serial());
+        press(&mut h, &kbd, ALT, KeyState::Pressed);
+        take(&log);
+        kbd.restore(&mut h, SERIAL_COUNTER.next_serial());
+        assert_eq!(
+            take(&log),
+            ["a enter 0", "a modifiers alt=true", "focus_changed a"]
+        );
+    }
+
+    #[test]
+    fn a_focus_change_while_withheld_waits_for_restore() {
+        let (mut h, kbd, log) = setup();
+        kbd.set_focus(&mut h, Some(target("a", &log)), SERIAL_COUNTER.next_serial());
+        kbd.withhold(&mut h, SERIAL_COUNTER.next_serial());
+        take(&log);
+        kbd.set_focus(&mut h, Some(target("b", &log)), SERIAL_COUNTER.next_serial());
+        kbd.set_focus(&mut h, None, SERIAL_COUNTER.next_serial());
+        kbd.set_focus(&mut h, Some(target("b", &log)), SERIAL_COUNTER.next_serial());
+        assert_eq!(take(&log), Vec::<String>::new(), "no second leave and no enter");
+        assert_eq!(kbd.current_focus(), Some(target("b", &log)));
+        kbd.restore(&mut h, SERIAL_COUNTER.next_serial());
+        assert_eq!(
+            take(&log),
+            ["b enter 0", "b modifiers alt=false", "focus_changed b"]
+        );
+    }
+
+    #[test]
+    fn restore_with_no_focus_or_not_withheld_sends_nothing() {
+        let (mut h, kbd, log) = setup();
+        kbd.withhold(&mut h, SERIAL_COUNTER.next_serial());
+        kbd.restore(&mut h, SERIAL_COUNTER.next_serial());
+        kbd.set_focus(&mut h, Some(target("a", &log)), SERIAL_COUNTER.next_serial());
+        take(&log);
+        kbd.restore(&mut h, SERIAL_COUNTER.next_serial());
+        assert_eq!(take(&log), Vec::<String>::new());
     }
 }
