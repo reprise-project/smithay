@@ -1449,6 +1449,7 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
     /// will be sent a [`wl_keyboard::Event::Leave`](wayland_server::protocol::wl_keyboard::Event::Leave)
     /// event, and if the new focus is not `None`,
     /// a [`wl_keyboard::Event::Enter`](wayland_server::protocol::wl_keyboard::Event::Enter) event will be sent.
+    /// While the focus is withheld this only records it; see [`KeyboardHandle::withhold`].
     #[instrument(level = "debug", parent = &self.arc.span, skip(self, data, focus), fields(focus = focus.is_some()))]
     pub fn set_focus(&self, data: &mut D, focus: Option<<D as SeatHandler>::KeyboardFocus>, serial: Serial) {
         self.run_grab_with_inner_handle(data, |data, handle, grab| {
@@ -1617,6 +1618,7 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
     /// End [`withhold`](KeyboardHandle::withhold): the focus is sent
     /// [`KeyboardTarget::enter`] with no pressed keys, then the current modifiers, and
     /// [`SeatHandler::focus_changed`] is called. Does nothing unless the focus is withheld.
+    /// A focus that died meanwhile is dropped without [`SeatHandler::focus_changed`].
     pub fn restore(&self, data: &mut D, serial: Serial) {
         let (focus, mods) = {
             let mut inner = self.arc.internal.lock().unwrap();
@@ -1986,6 +1988,7 @@ impl<D: SeatHandler + 'static> KeyboardInnerHandle<'_, D> {
     /// will be sent a [`wl_keyboard::Event::Leave`](wayland_server::protocol::wl_keyboard::Event::Leave)
     /// event, and if the new focus is not `None`,
     /// a [`wl_keyboard::Event::Enter`](wayland_server::protocol::wl_keyboard::Event::Enter) event will be sent.
+    /// While the focus is withheld this only records it; see [`KeyboardHandle::withhold`].
     pub fn set_focus(
         &mut self,
         data: &mut D,
