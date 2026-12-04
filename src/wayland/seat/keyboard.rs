@@ -75,7 +75,7 @@ where
         if kbd.version() >= 4 {
             kbd.repeat_info(guard.advertised_repeat_rate(kbd.version()), guard.repeat_delay);
         }
-        if let Some((focused, serial)) = guard.focus.as_ref() {
+        if let Some((focused, serial)) = guard.focus.as_ref().filter(|_| !guard.withheld) {
             if focused.same_client_as(&kbd.id()) {
                 let serialized = guard.mods_state.serialized;
                 let keys = serialize_pressed_keys(guard.pressed_keys.iter().copied());
