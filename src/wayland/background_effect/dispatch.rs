@@ -1,4 +1,6 @@
-use crate::wayland::background_effect::{BackgroundEffectSurfaceData, ExtBackgroundEffectHandler};
+use crate::wayland::background_effect::{
+    BackgroundEffectGlobalData, BackgroundEffectSurfaceData, ExtBackgroundEffectHandler,
+};
 use crate::wayland::compositor;
 use crate::wayland::{
     Dispatch2, GlobalData, GlobalDispatch2,
@@ -15,7 +17,8 @@ use wayland_protocols::ext::background_effect::v1::server::{
 };
 use wayland_server::{Client, DataInit, Dispatch, DisplayHandle, New, Resource};
 
-impl<D: ExtBackgroundEffectHandler> GlobalDispatch2<ExtBackgroundEffectManagerV1, D> for GlobalData
+impl<D: ExtBackgroundEffectHandler> GlobalDispatch2<ExtBackgroundEffectManagerV1, D>
+    for BackgroundEffectGlobalData
 where
     D: Dispatch<ExtBackgroundEffectManagerV1, GlobalData>,
 {
@@ -28,6 +31,7 @@ where
         data_init: &mut DataInit<'_, D>,
     ) {
         let manager = data_init.init(resource, GlobalData);
+        self.add_manager(&manager);
         manager.capabilities(state.capabilities());
     }
 }
