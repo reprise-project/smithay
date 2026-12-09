@@ -442,6 +442,12 @@ impl<D: SeatHandler + 'static> KbdInternal<D> {
         transitioned
     }
 
+    /// The keys a wl_keyboard the focus binds is entered with: those the focus saw pressed.
+    #[cfg(feature = "wayland_frontend")]
+    pub(crate) fn focus_pressed_keys(&self) -> impl Iterator<Item = Keycode> + '_ {
+        self.delivered_pressed_keys.iter().copied()
+    }
+
     /// The forwarded held keys and modifier state to announce to a newly-focused target on a
     /// focus change, from the seat's shared state.
     fn focus_enter_state(&self) -> (Vec<KeysymHandle<'_>>, ModifiersState) {
@@ -1950,7 +1956,7 @@ impl<D: SeatHandler + 'static> KeyboardInnerHandle<'_, D> {
             keycode,
         };
 
-        let unseen = key_state == KeyState::Released && inner.held_through_restore.remove(&keycode);
+        let unseen = inner.held_through_restore.remove(&keycode) && key_state == KeyState::Released;
         if !unseen {
             focus.key(self.seat, data, key, key_state, serial, time);
         }
@@ -2052,9 +2058,6 @@ impl<D: SeatHandler> KeyboardInnerHandle<'_, D> {
     /// Send a compositor-side key repeat to the focused keyboards
     pub fn input_repeat(&mut self, data: &mut D, keycode: Keycode, serial: Serial, time: InputTime) {
         let inner = self.inner.lock().unwrap();
-        if inner.withheld {
-            return;
-        }
         let Some((focus, _)) = inner.focus.as_ref() else {
             return;
         };
@@ -2455,6 +2458,22 @@ mod withhold_tests {
             take(&log),
             [format!("a key {A} Pressed"), format!("a key {A} Released")]
         );
+    }
+
+    #[test]
+    #[cfg(feature = "wayland_frontend")]
+    fn a_keyboard_bound_after_restore_is_entered_without_a_key_held_through_it() {
+        let (mut h, kbd, log) = setup();
+        kbd.set_focus(&mut h, Some(target("a", &log)), SERIAL_COUNTER.next_serial());
+        press(&mut h, &kbd, A, KeyState::Pressed);
+        let bound_keys = |kbd: &KeyboardHandle<H>| -> Vec<u32> {
+            let inner = kbd.arc.internal.lock().unwrap();
+            inner.focus_pressed_keys().map(|k| k.raw()).collect()
+        };
+        assert_eq!(bound_keys(&kbd), [A]);
+        kbd.withhold(&mut h, SERIAL_COUNTER.next_serial());
+        kbd.restore(&mut h, SERIAL_COUNTER.next_serial());
+        assert_eq!(bound_keys(&kbd), Vec::<u32>::new());
     }
 
     #[test]
