@@ -257,6 +257,9 @@ pub(crate) struct KbdInternal<D: SeatHandler> {
     /// Unlike `forwarded_pressed_keys`, this excludes presses swallowed by a grab.
     /// Updated on focus change as well, as the new focus receives the held keys in `enter`.
     delivered_pressed_keys: HashSet<Keycode>,
+    /// Keys held at [`KeyboardHandle::restore`]: the focus entered with them up, so their
+    /// release is not sent. A key leaves the set on its next press or a focus change.
+    held_through_restore: HashSet<Keycode>,
     pub(crate) mods_state: ModifiersState,
     xkb: Arc<Mutex<Xkb>>,
     pub(crate) repeat_rate: i32,
@@ -276,6 +279,7 @@ impl<D: SeatHandler> fmt::Debug for KbdInternal<D> {
             .field("pressed_keys", &self.pressed_keys)
             .field("forwarded_pressed_keys", &self.forwarded_pressed_keys)
             .field("delivered_pressed_keys", &self.delivered_pressed_keys)
+            .field("held_through_restore", &self.held_through_restore)
             .field("mods_state", &self.mods_state)
             .field("xkb", &self.xkb)
             .field("repeat_rate", &self.repeat_rate)
@@ -320,6 +324,7 @@ impl<D: SeatHandler + 'static> KbdInternal<D> {
             key_sources: HashMap::new(),
             forwarded_pressed_keys: HashSet::new(),
             delivered_pressed_keys: HashSet::new(),
+            held_through_restore: HashSet::new(),
             mods_state: ModifiersState::default(),
             xkb: Arc::new(Mutex::new(Xkb {
                 context,
@@ -1368,6 +1373,7 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
             match state {
                 KeyState::Pressed => {
                     inner.forwarded_pressed_keys.insert(keycode);
+                    inner.held_through_restore.remove(&keycode);
                 }
                 KeyState::Released => {
                     inner.forwarded_pressed_keys.remove(&keycode);
@@ -1617,7 +1623,8 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
 
     /// End [`withhold`](KeyboardHandle::withhold): the focus is sent
     /// [`KeyboardTarget::enter`] with no pressed keys, then the current modifiers, and
-    /// [`SeatHandler::focus_changed`] is called. Does nothing unless the focus is withheld.
+    /// [`SeatHandler::focus_changed`] is called. A key held meanwhile sends the focus no release.
+    /// Does nothing unless the focus is withheld.
     /// A focus that died meanwhile is dropped without [`SeatHandler::focus_changed`].
     pub fn restore(&self, data: &mut D, serial: Serial) {
         let (focus, mods) = {
@@ -1632,7 +1639,9 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
                 return;
             };
             *entered = serial;
-            (focus.clone(), inner.mods_state)
+            let focus = focus.clone();
+            inner.held_through_restore = inner.forwarded_pressed_keys.clone();
+            (focus, inner.mods_state)
         };
         let seat = self.get_seat(data);
         focus.enter(&seat, data, Vec::new(), serial);
@@ -1941,7 +1950,10 @@ impl<D: SeatHandler + 'static> KeyboardInnerHandle<'_, D> {
             keycode,
         };
 
-        focus.key(self.seat, data, key, key_state, serial, time);
+        let unseen = key_state == KeyState::Released && inner.held_through_restore.remove(&keycode);
+        if !unseen {
+            focus.key(self.seat, data, key, key_state, serial, time);
+        }
         if let Some(mods) = modifiers {
             focus.modifiers(self.seat, data, mods, serial);
         }
@@ -2011,6 +2023,7 @@ impl<D: SeatHandler + 'static> KeyboardInnerHandle<'_, D> {
                 (focus, Some((old_focus, _))) => {
                     trace!("Focus set to new surface");
                     inner.delivered_pressed_keys = inner.forwarded_pressed_keys.clone();
+                    inner.held_through_restore.clear();
                     let (keys, mods) = inner.focus_enter_state();
 
                     focus.replace(old_focus, self.seat, data, keys, mods, serial);
@@ -2018,6 +2031,7 @@ impl<D: SeatHandler + 'static> KeyboardInnerHandle<'_, D> {
                 }
                 (focus, None) => {
                     inner.delivered_pressed_keys = inner.forwarded_pressed_keys.clone();
+                    inner.held_through_restore.clear();
                     let (keys, mods) = inner.focus_enter_state();
 
                     focus.enter(self.seat, data, keys, serial);
@@ -2028,6 +2042,7 @@ impl<D: SeatHandler + 'static> KeyboardInnerHandle<'_, D> {
         } else if let Some((old_focus, _)) = inner.focus.take() {
             trace!("Focus unset");
             inner.delivered_pressed_keys.clear();
+            inner.held_through_restore.clear();
             old_focus.leave(self.seat, data, serial);
         }
     }
@@ -2037,6 +2052,9 @@ impl<D: SeatHandler> KeyboardInnerHandle<'_, D> {
     /// Send a compositor-side key repeat to the focused keyboards
     pub fn input_repeat(&mut self, data: &mut D, keycode: Keycode, serial: Serial, time: InputTime) {
         let inner = self.inner.lock().unwrap();
+        if inner.withheld {
+            return;
+        }
         let Some((focus, _)) = inner.focus.as_ref() else {
             return;
         };
@@ -2419,6 +2437,49 @@ mod withhold_tests {
             take(&log),
             ["a leave", "a enter 0", "a modifiers alt=false", "focus_changed a"]
         );
+    }
+
+    #[test]
+    fn a_key_held_through_withhold_and_restore_sends_no_release() {
+        let (mut h, kbd, log) = setup();
+        kbd.set_focus(&mut h, Some(target("a", &log)), SERIAL_COUNTER.next_serial());
+        press(&mut h, &kbd, A, KeyState::Pressed);
+        kbd.withhold(&mut h, SERIAL_COUNTER.next_serial());
+        kbd.restore(&mut h, SERIAL_COUNTER.next_serial());
+        take(&log);
+        press(&mut h, &kbd, A, KeyState::Released);
+        assert_eq!(take(&log), Vec::<String>::new());
+        press(&mut h, &kbd, A, KeyState::Pressed);
+        press(&mut h, &kbd, A, KeyState::Released);
+        assert_eq!(
+            take(&log),
+            [format!("a key {A} Pressed"), format!("a key {A} Released")]
+        );
+    }
+
+    #[test]
+    fn a_modifier_held_through_restore_sends_only_its_modifiers_on_release() {
+        let (mut h, kbd, log) = setup();
+        kbd.set_focus(&mut h, Some(target("a", &log)), SERIAL_COUNTER.next_serial());
+        press(&mut h, &kbd, ALT, KeyState::Pressed);
+        kbd.withhold(&mut h, SERIAL_COUNTER.next_serial());
+        kbd.restore(&mut h, SERIAL_COUNTER.next_serial());
+        take(&log);
+        press(&mut h, &kbd, ALT, KeyState::Released);
+        assert_eq!(take(&log), ["a modifiers alt=false"]);
+    }
+
+    #[test]
+    fn a_new_focus_after_restore_hears_the_release_of_a_key_it_entered_with() {
+        let (mut h, kbd, log) = setup();
+        kbd.set_focus(&mut h, Some(target("a", &log)), SERIAL_COUNTER.next_serial());
+        press(&mut h, &kbd, A, KeyState::Pressed);
+        kbd.withhold(&mut h, SERIAL_COUNTER.next_serial());
+        kbd.restore(&mut h, SERIAL_COUNTER.next_serial());
+        kbd.set_focus(&mut h, Some(target("b", &log)), SERIAL_COUNTER.next_serial());
+        take(&log);
+        press(&mut h, &kbd, A, KeyState::Released);
+        assert_eq!(take(&log), [format!("b key {A} Released")]);
     }
 
     #[test]
