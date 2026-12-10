@@ -98,6 +98,7 @@
 use std::{
     any::Any,
     collections::HashSet,
+    os::unix::io::BorrowedFd,
     sync::{Arc, Mutex},
 };
 
@@ -255,6 +256,24 @@ where
             Err(BufferAccessError::BadMap)
         }
     }
+}
+
+/// Call given closure with the file descriptor of the given buffer's pool
+///
+/// The closure gets the pool's file descriptor, the pool's current size and the
+/// specification of this buffer in this pool. The descriptor is the one the client sent:
+/// its type, size, seals and contents stay under the client's control.
+///
+/// If the buffer is not managed by the provided `ShmGlobal`, the closure is not called
+/// and this method will return `Err(BufferAccessError::NotManaged)`.
+pub fn with_buffer_fd<F, T>(buffer: &wl_buffer::WlBuffer, f: F) -> Result<T, BufferAccessError>
+where
+    F: FnOnce(BorrowedFd<'_>, usize, BufferData) -> T,
+{
+    let data = buffer
+        .data::<ShmBufferUserData>()
+        .ok_or(BufferAccessError::NotManaged)?;
+    Ok(f(data.pool.fd(), data.pool.size(), data.data))
 }
 
 /// Call given closure with the contents of the given buffer for mutable access
