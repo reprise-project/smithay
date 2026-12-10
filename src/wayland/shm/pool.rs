@@ -99,6 +99,10 @@ impl InnerPool {
         self.map.read().unwrap().size
     }
 
+    pub fn fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_fd()
+    }
+
     #[instrument(level = "trace", skip_all, name = "wayland_shm")]
     pub fn with_data<T, F: FnOnce(*const u8, usize) -> T>(&self, f: F) -> Result<T, ()> {
         // Place the sigbus handler
@@ -181,6 +185,10 @@ impl Pool {
 
     pub fn size(&self) -> usize {
         self.inner.as_ref().unwrap().size()
+    }
+
+    pub fn fd(&self) -> BorrowedFd<'_> {
+        self.inner.as_ref().unwrap().fd()
     }
 
     pub fn with_data<T, F: FnOnce(*const u8, usize) -> T>(&self, f: F) -> Result<T, ()> {
