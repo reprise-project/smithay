@@ -20,6 +20,20 @@ use crate::{utils::user_data::UserDataMap, wayland::compositor::CompositorClient
 
 use super::x11_sockets::{X11Lock, prepare_x11_sockets};
 
+/// Where a spawned `Xwayland` listens for X11 clients.
+enum Sockets<'a> {
+    /// Take a display's lock file and bind its sockets.
+    Grab {
+        display: Option<u32>,
+        open_abstract_socket: bool,
+    },
+    /// A display the caller holds, and the sockets it listens on.
+    Held {
+        display: u32,
+        listeners: &'a [BorrowedFd<'a>],
+    },
+}
+
 /// A handle to a running XWayland process. Using XWayland as an xserver for
 /// X11-based clients requires two connections: one wayland socket, where
 /// XWayland creates surfaces for its clients, and one X11 socket, where a
@@ -136,10 +150,12 @@ impl XWayland {
     {
         Self::spawn_inner(
             dh,
-            display,
+            Sockets::Grab {
+                display: display.into(),
+                open_abstract_socket,
+            },
             envs,
             extra_args,
-            open_abstract_socket,
             stdout,
             stderr,
             user_data,
@@ -180,10 +196,12 @@ impl XWayland {
     {
         Self::spawn_inner(
             dh,
-            display,
+            Sockets::Grab {
+                display: display.into(),
+                open_abstract_socket,
+            },
             envs,
             extra_args,
-            open_abstract_socket,
             stdout,
             stderr,
             user_data,
@@ -191,13 +209,55 @@ impl XWayland {
         )
     }
 
+    /// Spawns an `Xwayland` server on a display the caller already holds.
+    ///
+    /// Like [`spawn`](Self::spawn), but no lock file is taken and no socket is
+    /// bound: the caller owns display `display`'s lock file and passes the
+    /// listening sockets Xwayland accepts on in `listeners`. They are handed
+    /// to `Xwayland` with `-listenfd` and stay open in the caller, so the
+    /// display stays held after the server exits.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `Xwayland` cannot be started or its client cannot
+    /// be added to the display.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_on_display<K, V, I, A, AI, F>(
+        dh: &DisplayHandle,
+        display: u32,
+        listeners: &[BorrowedFd<'_>],
+        envs: I,
+        extra_args: AI,
+        stdout: impl Into<std::process::Stdio>,
+        stderr: impl Into<std::process::Stdio>,
+        user_data: F,
+    ) -> std::io::Result<(Self, Client)>
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<OsStr>,
+        V: AsRef<OsStr>,
+        AI: IntoIterator<Item = A>,
+        A: AsRef<OsStr>,
+        F: FnOnce(&UserDataMap),
+    {
+        Self::spawn_inner(
+            dh,
+            Sockets::Held { display, listeners },
+            envs,
+            extra_args,
+            stdout,
+            stderr,
+            user_data,
+            true,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn spawn_inner<K, V, I, A, AI, F>(
         dh: &DisplayHandle,
-        display: impl Into<Option<u32>>,
+        sockets: Sockets<'_>,
         envs: I,
         extra_args: AI,
-        open_abstract_socket: bool,
         stdout: impl Into<std::process::Stdio>,
         stderr: impl Into<std::process::Stdio>,
         user_data: F,
@@ -214,8 +274,22 @@ impl XWayland {
         let (x_wm_x11, x_wm_me) = UnixStream::pair()?;
         let (wl_x11, wl_me) = UnixStream::pair()?;
 
-        let (lock, listen_sockets) = prepare_x11_sockets(display.into(), open_abstract_socket)?;
-        let display_number = lock.display_number();
+        let (display_lock, listen_sockets, display_number, held) = match sockets {
+            Sockets::Grab {
+                display,
+                open_abstract_socket,
+            } => {
+                let (lock, listen_sockets) = prepare_x11_sockets(display, open_abstract_socket)?;
+                let display_number = lock.display_number();
+                (Some(lock), listen_sockets, display_number, &[][..])
+            }
+            Sockets::Held { display, listeners } => (None, Vec::new(), display, listeners),
+        };
+        let socket_fds: Vec<RawFd> = listen_sockets
+            .iter()
+            .map(|socket| socket.as_raw_fd())
+            .chain(held.iter().map(|fd| fd.as_raw_fd()))
+            .collect();
 
         // XWayland writes the the display number and a newline to this pipe when it's ready.
         let (displayfd_recv, displayfd_send) =
@@ -235,8 +309,8 @@ impl XWayland {
             .arg("-displayfd")
             .arg(displayfd_send.as_raw_fd().to_string());
 
-        for socket in &listen_sockets {
-            command.arg("-listenfd").arg(socket.as_raw_fd().to_string());
+        for socket in &socket_fds {
+            command.arg("-listenfd").arg(socket.to_string());
         }
 
         for arg in extra_args {
@@ -260,7 +334,6 @@ impl XWayland {
             let wayland_socket_fd = wl_x11.as_raw_fd();
             let wm_socket_fd = x_wm_x11.as_raw_fd();
             let pipe_fd = displayfd_send.as_raw_fd();
-            let socket_fds: Vec<_> = listen_sockets.iter().map(|socket| socket.as_raw_fd()).collect();
 
             command.pre_exec(move || {
                 // unset the CLOEXEC flag from the sockets we need to pass
@@ -290,7 +363,8 @@ impl XWayland {
         let wrapper = unsafe { calloop::generic::FdWrapper::new(displayfd_recv.as_raw_fd()) };
         let source = calloop::generic::Generic::new(wrapper, calloop::Interest::READ, calloop::Mode::Level);
         let inner = Instance {
-            display_lock: lock,
+            _display_lock: display_lock,
+            display_number,
             display_fd: displayfd_recv,
             x11_socket: Some(x_wm_me),
         };
@@ -328,7 +402,7 @@ impl XWayland {
     /// Returns the X11 display used by the instance, suitable for setting the
     /// `DISPLAY` environment variable.
     pub fn display_number(&self) -> u32 {
-        self.inner.lock().unwrap().display_lock.display_number()
+        self.inner.lock().unwrap().display_number
     }
 
     /// Returns a file descriptor which can be polled for readiness. When the fd
@@ -360,7 +434,9 @@ impl XWayland {
 
 #[derive(Debug)]
 struct Instance {
-    display_lock: X11Lock,
+    /// Released on drop; None on a display the caller holds.
+    _display_lock: Option<X11Lock>,
+    display_number: u32,
     x11_socket: Option<UnixStream>,
     display_fd: OwnedFd,
 }
@@ -396,7 +472,7 @@ impl calloop::EventSource for XWayland {
             callback(
                 XWaylandEvent::Ready {
                     x11_socket,
-                    display_number: guard.display_lock.display_number(),
+                    display_number: guard.display_number,
                 },
                 &mut (),
             );
