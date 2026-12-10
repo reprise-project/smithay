@@ -83,7 +83,7 @@ impl X11Lock {
                 // exist (so if a previous x server claimed it and did not
                 // exit gracefully and remove it), we claim it
                 // if we can't open it, give up
-                let mut file = ::std::fs::File::open(&filename).map_err(|_| ())?;
+                let mut file = open_lock(&filename).map_err(|_| ())?;
                 let mut spid = [0u8; 11];
                 file.read_exact(&mut spid).map_err(|_| ())?;
                 ::std::mem::drop(file);
@@ -118,6 +118,22 @@ impl X11Lock {
     pub(crate) fn display_number(&self) -> u32 {
         self.display
     }
+}
+
+/// Open an existing lock file for reading. Anything but a regular file (a
+/// FIFO, a device, a symlink) is an error, so it reads as a held display
+/// and reading it cannot block.
+fn open_lock(filename: &str) -> std::io::Result<std::fs::File> {
+    use rustix::fs::{FileType, Mode, OFlags};
+    let fd = rustix::fs::open(
+        filename,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::NOCTTY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    if FileType::from_raw_mode(rustix::fs::fstat(&fd)?.st_mode) != FileType::RegularFile {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    Ok(std::fs::File::from(fd))
 }
 
 impl Drop for X11Lock {
@@ -181,4 +197,33 @@ fn open_socket(addr: SocketAddrUnix) -> rustix::io::Result<UnixStream> {
     rustix::net::bind(&fd, &addr)?;
     rustix::net::listen(&fd, 1)?;
     Ok(UnixStream::from(fd))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::open_lock;
+
+    #[test]
+    fn a_fifo_lock_is_refused_without_blocking() {
+        let dir = std::env::temp_dir().join(format!("smithay-x11-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("fifo");
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &fifo,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::from_raw_mode(0o600),
+            0,
+        )
+        .unwrap();
+        let link = dir.join("link");
+        let file = dir.join("file");
+        std::fs::write(&file, "      4242\n").unwrap();
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+
+        assert!(open_lock(fifo.to_str().unwrap()).is_err());
+        assert!(open_lock(link.to_str().unwrap()).is_err());
+        assert!(open_lock(file.to_str().unwrap()).is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
