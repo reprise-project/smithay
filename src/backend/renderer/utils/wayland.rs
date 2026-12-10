@@ -325,6 +325,19 @@ impl RendererSurfaceState {
         self.textures.get(&id.erased()).and_then(|e| e.downcast_ref())
     }
 
+    /// Sets the texture the renderer of `id` draws for the current buffer
+    ///
+    /// [`import_surface`] then leaves the buffer alone for that renderer. The texture is
+    /// dropped with the others when the surface commits a new buffer or is reset.
+    pub fn set_texture<T>(&mut self, id: ContextId<T>, texture: T)
+    where
+        T: Texture + 'static,
+    {
+        let id = id.erased();
+        self.renderer_seen.insert(id.clone(), self.current_commit());
+        self.textures.insert(id, Box::new(texture));
+    }
+
     /// Gets the opaque regions of this surface
     pub fn opaque_regions(&self) -> Option<&[Rectangle<i32, Logical>]> {
         // If the surface is unmapped there can be no opaque regions
