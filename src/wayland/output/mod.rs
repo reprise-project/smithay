@@ -287,6 +287,19 @@ impl Output {
         }
     }
 
+    pub(crate) fn wl_resend_geometry(&self) {
+        let inner = self.inner.0.lock().unwrap();
+        for output in &inner.instances {
+            let Ok(output) = output.upgrade() else {
+                continue;
+            };
+            inner.send_geometry_to(&output);
+            if output.version() >= 2 {
+                output.done();
+            }
+        }
+    }
+
     /// Check is given [`wl_output`](WlOutput) instance is managed by this [`Output`].
     pub fn owns(&self, output: &WlOutput) -> bool {
         self.inner
@@ -397,5 +410,71 @@ impl Output {
     pub(crate) fn cleanup_surfaces(&self) {
         let mut inner = self.inner.0.lock().unwrap();
         inner.surfaces.retain(|s| s.is_alive());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::output::PhysicalProperties;
+    use std::{io::Read, os::unix::net::UnixStream};
+    use wayland_server::backend::ClientData;
+
+    struct TestClient;
+    impl ClientData for TestClient {}
+
+    struct TestState;
+    crate::delegate_dispatch2!(TestState);
+
+    /// The opcode and arguments of each message in `bytes`.
+    fn messages(bytes: &[u8]) -> Vec<(u16, Vec<u8>)> {
+        let word = |at: usize| u32::from_ne_bytes(bytes[at..at + 4].try_into().unwrap());
+        let mut out = Vec::new();
+        let mut at = 0;
+        while at < bytes.len() {
+            let head = word(at + 4);
+            let size = (head >> 16) as usize;
+            out.push(((head & 0xffff) as u16, bytes[at + 8..at + size].to_vec()));
+            at += size;
+        }
+        out
+    }
+
+    #[test]
+    fn set_subpixel_resends_geometry_then_done() {
+        let display = wayland_server::Display::<TestState>::new().unwrap();
+        let mut dh = display.handle();
+        let (server, mut peer) = UnixStream::pair().unwrap();
+        let client = dh.insert_client(server, Arc::new(TestClient)).unwrap();
+        let physical = PhysicalProperties {
+            size: (300, 200).into(),
+            subpixel: Subpixel::Unknown,
+            make: "make".into(),
+            model: "model".into(),
+            serial_number: "1".into(),
+        };
+        let output = Output::new("test".into(), physical);
+        let data = OutputUserData {
+            output: output.downgrade(),
+            last_client_scale: AtomicF64::new(1.),
+            client_scale: Arc::new(AtomicF64::new(1.)),
+        };
+        let wl = client
+            .create_resource::<WlOutput, _, TestState>(&dh, 4, data)
+            .unwrap();
+        output.inner.0.lock().unwrap().instances.push(wl.downgrade());
+
+        output.set_subpixel(Subpixel::HorizontalBgr);
+        dh.flush_clients().unwrap();
+
+        assert_eq!(output.physical_properties().subpixel, Subpixel::HorizontalBgr);
+        peer.set_nonblocking(true).unwrap();
+        let mut bytes = Vec::new();
+        let _ = peer.read_to_end(&mut bytes);
+        let sent = messages(&bytes);
+        let opcodes: Vec<u16> = sent.iter().map(|(op, _)| *op).collect();
+        assert_eq!(opcodes, [0, 2], "geometry, then done");
+        let subpixel = i32::from_ne_bytes(sent[0].1[16..20].try_into().unwrap());
+        assert_eq!(subpixel, WlSubpixel::HorizontalBgr as i32);
     }
 }

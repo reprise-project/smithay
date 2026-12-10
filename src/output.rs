@@ -407,6 +407,15 @@ impl Output {
         self.wl_change_current_state(new_mode, new_transform.map(Into::into), new_scale, new_location)
     }
 
+    /// Change the subpixel layout in this output's physical properties
+    ///
+    /// Every bound `wl_output` is sent its geometry again, followed by `done`.
+    pub fn set_subpixel(&self, subpixel: Subpixel) {
+        self.inner.0.lock().unwrap().physical.subpixel = subpixel;
+        #[cfg(feature = "wayland_frontend")]
+        self.wl_resend_geometry();
+    }
+
     /// Returns the user data of this output
     pub fn user_data(&self) -> &UserDataMap {
         &self.inner.1
