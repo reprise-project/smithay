@@ -163,6 +163,11 @@ impl PrivateSurfaceData {
         }
     }
 
+    #[cfg(test)]
+    pub fn destruction_hook_count(surface: &WlSurface) -> usize {
+        Self::lock_user_data(surface).destruction_hooks.len()
+    }
+
     pub fn lock_user_data(surface: &WlSurface) -> MutexGuard<'_, PrivateSurfaceData> {
         surface.data::<SurfaceUserData>().unwrap().inner.lock().unwrap()
     }
