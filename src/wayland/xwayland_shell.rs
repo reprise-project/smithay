@@ -362,23 +362,109 @@ fn serial_commit_hook<D: XWaylandShellHandler + XwmHandler + SeatHandler + 'stat
                     }
                 } else {
                     // this is necessary for the atom-handler to look up the matching surface
-                    let previous = XWaylandShellHandler::xwayland_shell_state(state)
-                        .by_serial
-                        .insert(serial, surface.clone());
-
-                    // The pending serial is never cleared, so this runs on every commit of the
-                    // surface: only add the destruction hook the first time. The hook only removes
-                    // the entry while it still belongs to this surface, as a serial can be reused.
-                    if previous.as_ref() != Some(surface) {
-                        compositor::add_destruction_hook::<D, _>(surface, move |state, surface| {
-                            let by_serial = &mut XWaylandShellHandler::xwayland_shell_state(state).by_serial;
-                            if by_serial.get(&serial) == Some(surface) {
-                                by_serial.remove(&serial);
-                            }
-                        });
-                    }
+                    track_serial(state, serial, surface);
                 }
             }
         }
+    }
+}
+
+/// Maps `serial` to `surface` until the surface is destroyed.
+///
+/// The pending serial is never cleared, so this runs on every commit of the surface: only the
+/// first adds a destruction hook. The hook removes the entry only while it still belongs to this
+/// surface, as a serial can be reused.
+fn track_serial<D: XWaylandShellHandler + 'static>(state: &mut D, serial: u64, surface: &WlSurface) {
+    let previous = XWaylandShellHandler::xwayland_shell_state(state)
+        .by_serial
+        .insert(serial, surface.clone());
+    if previous.as_ref() != Some(surface) {
+        compositor::add_destruction_hook::<D, _>(surface, move |state, surface| {
+            let by_serial = &mut XWaylandShellHandler::xwayland_shell_state(state).by_serial;
+            if by_serial.get(&serial) == Some(surface) {
+                by_serial.remove(&serial);
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{os::unix::net::UnixStream, sync::Arc};
+
+    use wayland_server::backend::{ClientData, ClientId, DisconnectReason};
+
+    use super::*;
+    use crate::wayland::compositor::{
+        CompositorClientState, CompositorHandler, CompositorState, SurfaceUserData,
+    };
+
+    #[derive(Default)]
+    struct TestClientData {
+        compositor: CompositorClientState,
+    }
+
+    impl ClientData for TestClientData {
+        fn disconnected(&self, _: ClientId, _: DisconnectReason) {}
+    }
+
+    struct TestState {
+        compositor: CompositorState,
+        shell: XWaylandShellState,
+    }
+
+    impl CompositorHandler for TestState {
+        fn compositor_state(&mut self) -> &mut CompositorState {
+            &mut self.compositor
+        }
+        fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
+            &client.get_data::<TestClientData>().unwrap().compositor
+        }
+        fn commit(&mut self, _: &WlSurface) {}
+    }
+
+    impl XWaylandShellHandler for TestState {
+        fn xwayland_shell_state(&mut self) -> &mut XWaylandShellState {
+            &mut self.shell
+        }
+    }
+
+    crate::delegate_dispatch2!(TestState);
+
+    #[test]
+    fn serial_commit_hook_adds_one_destruction_hook() {
+        let display = wayland_server::Display::<TestState>::new().unwrap();
+        let mut dh = display.handle();
+        let (server, _peer) = UnixStream::pair().unwrap();
+        let client = dh
+            .insert_client(server, Arc::new(TestClientData::default()))
+            .unwrap();
+        let compositor = CompositorState::new::<TestState>(&dh);
+        // The shell's own global needs an Xwm handler; the test only reads `by_serial`.
+        let global = compositor.compositor_global();
+        let mut state = TestState {
+            compositor,
+            shell: XWaylandShellState {
+                global,
+                by_serial: HashMap::new(),
+            },
+        };
+        let surface = SurfaceUserData::test_surface::<TestState>(&client, &dh);
+        let before = compositor::destruction_hook_count(&surface);
+
+        track_serial(&mut state, 7, &surface);
+        track_serial(&mut state, 7, &surface);
+        assert_eq!(compositor::destruction_hook_count(&surface), before + 1);
+        assert_eq!(state.shell.surface_for_serial(7), Some(surface.clone()));
+
+        let later = SurfaceUserData::test_surface::<TestState>(&client, &dh);
+        track_serial(&mut state, 7, &later);
+        assert_eq!(state.shell.surface_for_serial(7), Some(later.clone()));
+        compositor::destroy_for_test(&mut state, &surface);
+        assert_eq!(
+            state.shell.surface_for_serial(7),
+            Some(later),
+            "the first surface's hook leaves the serial its successor took"
+        );
     }
 }
