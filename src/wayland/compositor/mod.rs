@@ -500,6 +500,17 @@ where
     PrivateSurfaceData::add_post_commit_hook(surface, hook)
 }
 
+#[cfg(test)]
+pub(crate) fn destruction_hook_count(surface: &WlSurface) -> usize {
+    PrivateSurfaceData::destruction_hook_count(surface)
+}
+
+/// Runs the cleanup of a destroyed `surface`, its destruction hooks included.
+#[cfg(test)]
+pub(crate) fn destroy_for_test<D: 'static>(state: &mut D, surface: &WlSurface) {
+    PrivateSurfaceData::cleanup(state, surface.data::<SurfaceUserData>().unwrap(), surface)
+}
+
 /// Register a destruction hook to be invoked on surface destruction
 ///
 /// It'll be invoked when the surface is destroyed (either explicitly by the client or on
