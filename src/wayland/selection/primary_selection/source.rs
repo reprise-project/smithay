@@ -9,7 +9,9 @@ use crate::{
     input::Seat,
     wayland::{
         Dispatch2,
-        selection::{offer::OfferReplySource, seat_data::SeatData, source::SelectionSourceProvider},
+        selection::{
+            offer::OfferReplySource, seat_data::SeatData, source::SelectionSourceProvider, takes_mime_type,
+        },
     },
 };
 
@@ -47,17 +49,22 @@ where
         &self,
         state: &mut D,
         _client: &wayland_server::Client,
-        _resource: &PrimarySource,
+        resource: &PrimarySource,
         request: primary_source::Request,
         _dhandle: &DisplayHandle,
         _data_init: &mut wayland_server::DataInit<'_, D>,
     ) {
-        let _primary_selection_state = state.primary_selection_state();
         let mut data = self.inner.lock().unwrap();
 
         match request {
             primary_source::Request::Offer { mime_type } => {
-                data.mime_types.push(mime_type);
+                let used = state
+                    .primary_selection_state()
+                    .used_sources
+                    .contains_key(resource);
+                if takes_mime_type(&data.mime_types, &mime_type, used) {
+                    data.mime_types.push(mime_type);
+                }
             }
             primary_source::Request::Destroy => {}
             _ => unreachable!(),

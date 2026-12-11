@@ -141,7 +141,7 @@ use crate::{
     output::Output,
     utils::{Client, Logical, Point, Rectangle, Size, x11rb::X11Source},
     wayland::{
-        selection::SelectionTarget,
+        selection::{MAX_MIME_TYPE_LEN, MAX_MIME_TYPES, SelectionTarget},
         xwayland_shell::{self, XWaylandShellHandler},
     },
 };
@@ -2157,9 +2157,11 @@ where
                         if prop.type_ == AtomEnum::ATOM.into() {
                             if let Some(values) = prop.value32() {
                                 let mime_types = values
-                                    .filter_map(|val| match val {
-                                        val if val == xwm.atoms.TARGETS || val == xwm.atoms.TIMESTAMP => None,
-                                        val => mime_from_atom(val, &conn, &xwm.atoms).transpose(),
+                                    .filter(|&val| val != xwm.atoms.TARGETS && val != xwm.atoms.TIMESTAMP)
+                                    .take(MAX_MIME_TYPES)
+                                    .filter_map(|val| mime_from_atom(val, &conn, &xwm.atoms).transpose())
+                                    .filter(|mime| {
+                                        mime.as_ref().map_or(true, |m| m.len() <= MAX_MIME_TYPE_LEN)
                                     })
                                     .collect::<Result<Vec<String>, _>>()?;
 
