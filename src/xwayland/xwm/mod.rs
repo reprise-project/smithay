@@ -145,22 +145,29 @@ use crate::{
         xwayland_shell::{self, XWaylandShellHandler},
     },
 };
-use calloop::{Interest, LoopHandle, Mode, PostAction, generic::Generic, ping};
+use calloop::{
+    Interest, LoopHandle, Mode, PostAction, RegistrationToken,
+    generic::Generic,
+    ping,
+    timer::{TimeoutAction, Timer},
+};
 use portable_atomic::AtomicF64;
 use rustix::fs::OFlags;
 use std::{
     cell::RefCell,
     cmp::Reverse,
     collections::{BinaryHeap, HashMap},
+    fmt,
     ops::Deref,
     os::unix::{
         io::{AsFd, OwnedFd},
         net::UnixStream,
     },
     sync::{
-        Arc, Weak,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
     },
+    time::Instant,
 };
 use tracing::{debug, debug_span, info, trace, warn};
 use wayland_server::{DisplayHandle, Resource};
@@ -637,6 +644,7 @@ pub struct X11Wm {
     is_showing_desktop: bool,
 
     pub(super) focus_release: FocusReleaseHandle,
+    loop_ops: LoopOps,
 
     span: tracing::Span,
 }
@@ -644,6 +652,7 @@ pub struct X11Wm {
 impl Drop for X11Wm {
     fn drop(&mut self) {
         xwm_id::remove(self.id.0);
+        self.end_transfers();
 
         // Break reference cycle caused by deferred_sync hook
         for window in std::mem::take(&mut self.windows) {
@@ -681,15 +690,69 @@ impl FocusReleaseHandle {
         self.pending.store(false, Ordering::Release);
     }
 
-    fn dispatch(&self) {
-        if !self.pending.swap(false, Ordering::AcqRel) {
-            return;
+    /// The source's callback. It holds no [`ping::Ping`], so the source closes once the window
+    /// manager and its surfaces drop theirs.
+    fn dispatcher(&self) -> impl FnMut() + 'static {
+        let (pending, conn) = (self.pending.clone(), self.conn.clone());
+        move || {
+            if !pending.swap(false, Ordering::AcqRel) {
+                return;
+            }
+            let Some(conn) = conn.upgrade() else { return };
+            if let Err(err) = conn.set_input_focus(InputFocus::NONE, x11rb::NONE, x11rb::CURRENT_TIME) {
+                warn!("Unable to release X11 keyboard focus: {}", err);
+            }
+            let _ = conn.flush();
         }
-        let Some(conn) = self.conn.upgrade() else { return };
-        if let Err(err) = conn.set_input_focus(InputFocus::NONE, x11rb::NONE, x11rb::CURRENT_TIME) {
-            warn!("Unable to release X11 keyboard focus: {}", err);
-        }
-        let _ = conn.flush();
+    }
+}
+
+/// The event loop calls [`X11Wm`] makes outside an event's dispatch, where it holds no typed
+/// handle.
+struct LoopOps {
+    remove: Box<dyn Fn(RegistrationToken)>,
+    /// Starts the timer that ends a selection's unanswered reads at their deadline.
+    expire: Box<dyn Fn(Weak<Mutex<PendingTransfers>>)>,
+}
+
+impl fmt::Debug for LoopOps {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LoopOps").finish_non_exhaustive()
+    }
+}
+
+impl LoopOps {
+    fn new<D: 'static>(handle: &LoopHandle<'static, D>) -> Self {
+        let weak = handle.downgrade();
+        let remove = {
+            let weak = weak.clone();
+            Box::new(move |token| {
+                if let Some(handle) = weak.upgrade() {
+                    handle.remove(token);
+                }
+            })
+        };
+        let expire = Box::new(move |pending: Weak<Mutex<PendingTransfers>>| {
+            let Some(handle) = weak.upgrade() else { return };
+            let timer = Timer::from_duration(PENDING_DEADLINE);
+            let inserted = handle.insert_source(timer, move |_, _, _| {
+                let Some(pending) = pending.upgrade() else {
+                    return TimeoutAction::Drop;
+                };
+                let mut pending = pending.lock().unwrap();
+                match pending.expire(Instant::now()) {
+                    Some(next) => TimeoutAction::ToInstant(next),
+                    None => {
+                        pending.disarm();
+                        TimeoutAction::Drop
+                    }
+                }
+            });
+            if let Err(err) = inserted {
+                warn!(?err, "Unable to time out selection reads");
+            }
+        });
+        Self { remove, expire }
     }
 }
 
@@ -1036,10 +1099,8 @@ impl X11Wm {
         let wm_window = OwnedX11Window::new(win, &conn);
 
         let (focus_release, focus_release_source) = FocusReleaseHandle::new(&conn)?;
-        {
-            let release = focus_release.clone();
-            handle.insert_source(focus_release_source, move |_, _, _| release.dispatch())?;
-        }
+        let mut release = focus_release.dispatcher();
+        handle.insert_source(focus_release_source, move |_, _, _| release())?;
 
         drop(_guard);
         let wm = Self {
@@ -1064,6 +1125,7 @@ impl X11Wm {
             client_list_stacking: Vec::new(),
             is_showing_desktop: false,
             focus_release,
+            loop_ops: LoopOps::new(&handle),
             span,
         };
 
@@ -1082,10 +1144,19 @@ impl X11Wm {
                 }
             }
             calloop::channel::Event::Closed => {
+                data.xwm_state(id).end_transfers();
                 data.disconnected(id);
             }
         })?;
         Ok(wm)
+    }
+
+    /// Removes every selection transfer's source from the loop, so none outlives the connection.
+    fn end_transfers(&mut self) {
+        let remove = &*self.loop_ops.remove;
+        self.clipboard.end_transfers(remove);
+        self.primary.end_transfers(remove);
+        self.dnd.selection.end_transfers(remove);
     }
 
     /// Id of this X11 WM
@@ -1417,10 +1488,14 @@ impl X11Wm {
         )?;
         self.conn.flush()?;
 
-        selection.pending_transfers.lock().unwrap().insert(
+        let mut pending = selection.pending_transfers.lock().unwrap();
+        pending.insert(
             incoming_window,
             (OwnedX11Window::new(incoming_window, &self.conn), fd),
         );
+        if pending.arm() {
+            (self.loop_ops.expire)(Arc::downgrade(&selection.pending_transfers));
+        }
         Ok(())
     }
 
