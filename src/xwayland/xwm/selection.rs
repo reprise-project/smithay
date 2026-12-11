@@ -3,6 +3,7 @@ use std::{
     fmt,
     os::fd::{BorrowedFd, OwnedFd},
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 use calloop::{LoopHandle, RegistrationToken};
@@ -42,9 +43,89 @@ pub struct XWmSelection {
     pub mime_types: Vec<String>,
     pub timestamp: u32,
 
-    pub pending_transfers: Arc<Mutex<HashMap<X11Window, (OwnedX11Window, OwnedFd)>>>,
+    pub pending_transfers: Arc<Mutex<PendingTransfers>>,
     pub incoming: HashMap<X11Window, IncomingTransfer>,
     pub outgoing: HashMap<X11Window, OutgoingTransfer>,
+}
+
+/// The longest a read waits for the selection owner's answer.
+pub const PENDING_DEADLINE: Duration = Duration::from_secs(10);
+/// The most reads a selection keeps waiting on its owner; a new one ends the oldest.
+pub const PENDING_MAX: usize = 32;
+
+/// The reads of a selection asked of its X11 owner and not answered yet, by the window the answer
+/// comes to.
+pub type PendingTransfers = Pending<(OwnedX11Window, OwnedFd)>;
+
+/// Reads waiting on a selection owner, each for at most [`PENDING_DEADLINE`] and at most
+/// [`PENDING_MAX`] at once. Dropping one closes its window and the reader's pipe.
+#[derive(Debug)]
+pub struct Pending<T> {
+    reads: HashMap<X11Window, (T, Instant)>,
+    /// A timer will call [`Pending::expire`].
+    armed: bool,
+}
+
+impl<T> Default for Pending<T> {
+    fn default() -> Self {
+        Self {
+            reads: HashMap::new(),
+            armed: false,
+        }
+    }
+}
+
+impl<T> Pending<T> {
+    pub fn insert(&mut self, window: X11Window, read: T) {
+        self.insert_at(window, read, Instant::now());
+    }
+
+    fn insert_at(&mut self, window: X11Window, read: T, now: Instant) {
+        self.expire(now);
+        while self.reads.len() >= PENDING_MAX && !self.reads.contains_key(&window) {
+            let oldest = self
+                .reads
+                .iter()
+                .min_by_key(|(_, (_, since))| *since)
+                .map(|(w, _)| *w);
+            self.reads.remove(&oldest.unwrap());
+        }
+        self.reads.insert(window, (read, now));
+    }
+
+    pub fn remove(&mut self, window: &X11Window) -> Option<T> {
+        self.reads.remove(window).map(|(read, _)| read)
+    }
+
+    pub fn contains_key(&self, window: &X11Window) -> bool {
+        self.reads.contains_key(window)
+    }
+
+    pub fn clear(&mut self) {
+        self.reads.clear();
+    }
+
+    /// Drops the reads past their deadline at `now`. The next deadline, if any read is left.
+    pub fn expire(&mut self, now: Instant) -> Option<Instant> {
+        self.reads
+            .retain(|_, (_, since)| now.saturating_duration_since(*since) < PENDING_DEADLINE);
+        self.reads
+            .values()
+            .map(|(_, since)| *since + PENDING_DEADLINE)
+            .min()
+    }
+
+    /// Whether the caller must start a timer for [`Pending::expire`]: reads wait and none runs.
+    pub fn arm(&mut self) -> bool {
+        let arm = !self.armed && !self.reads.is_empty();
+        self.armed |= arm;
+        arm
+    }
+
+    /// The timer stops: [`Pending::expire`] found no read left.
+    pub fn disarm(&mut self) {
+        self.armed = false;
+    }
 }
 
 pub struct IncomingTransfer {
@@ -222,7 +303,7 @@ impl XWmSelection {
             owner: x11rb::NONE,
             mime_types: Vec::new(),
             timestamp: x11rb::CURRENT_TIME,
-            pending_transfers: Arc::new(Mutex::new(HashMap::new())),
+            pending_transfers: Arc::new(Mutex::new(Pending::default())),
             incoming: HashMap::new(),
             outgoing: HashMap::new(),
         })
@@ -240,6 +321,21 @@ impl XWmSelection {
         } else {
             false
         }) || self.pending_transfers.lock().unwrap().remove(window).is_some()
+    }
+
+    /// Removes every transfer's source from the loop and drops the reads still asked of the owner.
+    pub fn end_transfers(&mut self, remove: &dyn Fn(RegistrationToken)) {
+        for (_, mut transfer) in self.incoming.drain() {
+            if let Some(token) = transfer.token.take() {
+                remove(token);
+            }
+        }
+        for (_, mut transfer) in self.outgoing.drain() {
+            if let Some(token) = transfer.token.take() {
+                remove(token);
+            }
+        }
+        self.pending_transfers.lock().unwrap().clear();
     }
 
     pub fn has_window(&self, window: &X11Window) -> bool {
@@ -400,4 +496,44 @@ pub fn send_selection_notify_resp(
     )?;
     conn.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read;
+
+    use super::*;
+
+    #[test]
+    fn a_silent_x11_owner_keeps_at_most_32_transfers() {
+        let start = Instant::now();
+        let mut pending = Pending::default();
+        let mut readers = Vec::new();
+        for window in 0..100u32 {
+            let (reader, writer) = std::io::pipe().unwrap();
+            let at = start + Duration::from_millis(window.into());
+            pending.insert_at(window, OwnedFd::from(writer), at);
+            readers.push(reader);
+        }
+        assert_eq!(pending.reads.len(), PENDING_MAX);
+        assert!(!pending.contains_key(&67) && pending.contains_key(&68) && pending.contains_key(&99));
+        let mut read = Vec::new();
+        assert_eq!(
+            readers[0].read_to_end(&mut read).unwrap(),
+            0,
+            "the oldest read's pipe is closed"
+        );
+
+        assert!(pending.arm());
+        assert!(!pending.arm(), "one timer per selection");
+        let next = pending.expire(start + PENDING_DEADLINE + Duration::from_millis(80));
+        assert_eq!(next, Some(start + PENDING_DEADLINE + Duration::from_millis(81)));
+        assert_eq!(pending.reads.len(), 19);
+        assert_eq!(pending.expire(start + PENDING_DEADLINE * 2), None);
+        assert!(pending.reads.is_empty());
+        assert_eq!(readers[99].read_to_end(&mut read).unwrap(), 0);
+        pending.disarm();
+        pending.insert(7, OwnedFd::from(std::io::pipe().unwrap().1));
+        assert!(pending.arm(), "a read after the timer stopped starts another");
+    }
 }
