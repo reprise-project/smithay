@@ -24,6 +24,7 @@ use crate::wayland::Dispatch2;
 use crate::wayland::selection::offer::OfferReplySource;
 use crate::wayland::selection::seat_data::SeatData;
 use crate::wayland::selection::source::SelectionSourceProvider;
+use crate::wayland::selection::takes_mime_type;
 
 use super::DataDeviceHandler;
 
@@ -52,9 +53,9 @@ where
 {
     fn request(
         &self,
-        _state: &mut D,
+        state: &mut D,
         _client: &wayland_server::Client,
-        _resource: &WlDataSource,
+        resource: &WlDataSource,
         request: wl_data_source::Request,
         _dhandle: &DisplayHandle,
         _data_init: &mut wayland_server::DataInit<'_, D>,
@@ -63,7 +64,10 @@ where
 
         match request {
             wl_data_source::Request::Offer { mime_type } => {
-                data.mime_types.push(mime_type);
+                let used = state.data_device_state().used_sources.contains_key(resource);
+                if takes_mime_type(&data.mime_types, &mime_type, used) {
+                    data.mime_types.push(mime_type);
+                }
             }
             wl_data_source::Request::SetActions { dnd_actions } => match dnd_actions {
                 wayland_server::WEnum::Value(dnd_actions) => {
