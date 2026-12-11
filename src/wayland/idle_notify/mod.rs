@@ -53,7 +53,7 @@ use std::{
         Mutex,
         atomic::{self, AtomicBool},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use calloop::{LoopHandle, RegistrationToken, timer::TimeoutAction};
@@ -78,12 +78,18 @@ pub trait IdleNotifierHandler: Sized {
     fn idle_notifier_state(&mut self) -> &mut IdleNotifierState<Self>;
 }
 
+/// How many idle notifications one client may hold; one more is a protocol error.
+pub const MAX_NOTIFICATIONS_PER_CLIENT: usize = 16;
+
 /// User data of the [`ExtIdleNotificationV1`] resource
 #[derive(Debug)]
 pub struct IdleNotificationUserData {
     seat: WlSeat,
     is_idle: AtomicBool,
     timeout: Duration,
+    /// When the countdown last restarted other than by seat activity: on creation, on the end
+    /// of an inhibition, or on resuming from idle.
+    armed_at: Mutex<Instant>,
     timer_token: Mutex<Option<RegistrationToken>>,
 
     /// If listener was created with `get_input_idle_notification`
@@ -106,13 +112,31 @@ impl IdleNotificationUserData {
     fn is_idle(&self) -> bool {
         self.is_idle.load(atomic::Ordering::Acquire)
     }
+
+    fn new(seat: WlSeat, timeout: u32, ignore_inhibitor: bool) -> Self {
+        Self {
+            seat,
+            is_idle: AtomicBool::new(false),
+            timeout: Duration::from_millis(timeout as u64),
+            armed_at: Mutex::new(Instant::now()),
+            timer_token: Mutex::new(None),
+            ignore_inhibitor,
+        }
+    }
+}
+
+/// The notifications of one `wl_seat` and when it last saw activity.
+#[derive(Debug, Default)]
+struct SeatNotifications {
+    notifications: Vec<ExtIdleNotificationV1>,
+    last_activity: Option<Instant>,
 }
 
 /// State of ext-idle-notify module
 #[derive(Debug)]
 pub struct IdleNotifierState<D> {
     global: GlobalId,
-    notifications: HashMap<WlSeat, Vec<ExtIdleNotificationV1>>,
+    seats: HashMap<WlSeat, SeatNotifications>,
     loop_handle: LoopHandle<'static, D>,
     is_inhibited: bool,
 }
@@ -121,14 +145,28 @@ impl<D: IdleNotifierHandler> IdleNotifierState<D> {
     /// Create new [`ExtIdleNotifierV1`] global.
     pub fn new(display: &DisplayHandle, loop_handle: LoopHandle<'static, D>) -> Self
     where
-        D: GlobalDispatch<ExtIdleNotifierV1, GlobalData>,
+        D: GlobalDispatch<ExtIdleNotifierV1, IdleNotifierGlobalData>,
         D: IdleNotifierHandler,
         D: 'static,
     {
-        let global = display.create_global::<D, ExtIdleNotifierV1, _>(2, GlobalData);
+        Self::new_with_filter(display, loop_handle, |_| true)
+    }
+
+    /// Create new [`ExtIdleNotifierV1`] global, visible to the clients `filter` passes.
+    pub fn new_with_filter<F>(display: &DisplayHandle, loop_handle: LoopHandle<'static, D>, filter: F) -> Self
+    where
+        D: GlobalDispatch<ExtIdleNotifierV1, IdleNotifierGlobalData>,
+        D: IdleNotifierHandler,
+        D: 'static,
+        F: for<'c> Fn(&'c Client) -> bool + Send + Sync + 'static,
+    {
+        let data = IdleNotifierGlobalData {
+            filter: Box::new(filter),
+        };
+        let global = display.create_global::<D, ExtIdleNotifierV1, _>(2, data);
         Self {
             global,
-            notifications: HashMap::new(),
+            seats: HashMap::new(),
             loop_handle,
             is_inhibited: false,
         }
@@ -159,7 +197,7 @@ impl<D: IdleNotifierHandler> IdleNotifierState<D> {
                     self.loop_handle.remove(token);
                 }
             } else {
-                self.reinsert_timer(notification);
+                self.arm(notification);
             }
         }
     }
@@ -172,20 +210,23 @@ impl<D: IdleNotifierHandler> IdleNotifierState<D> {
     /// Should be called whenever activity occurs on a seat, eg. mouse/keyboard input.
     ///
     /// You may want to use [`Self::notify_activity`] instead which accepts a [`Seat`].
+    ///
+    /// Only idle notifications are touched: the others' timers find the new activity when
+    /// they fire and wait out the rest.
     pub fn notify_activity_for_wl_seat(&mut self, seat: &WlSeat) {
-        let Some(notifications) = self.notifications.get(seat) else {
+        let Some(entry) = self.seats.get_mut(seat) else {
             return;
         };
+        entry.last_activity = Some(Instant::now());
 
-        for notification in notifications {
+        for notification in &self.seats[seat].notifications {
             let data = notification.data::<IdleNotificationUserData>().unwrap();
 
             if data.is_idle() {
                 notification.resumed();
                 data.set_idle(false);
+                self.arm(notification);
             }
-
-            self.reinsert_timer(notification);
         }
     }
 
@@ -195,10 +236,18 @@ impl<D: IdleNotifierHandler> IdleNotifierState<D> {
     }
 
     fn notifications(&self) -> impl Iterator<Item = &ExtIdleNotificationV1> {
-        self.notifications.values().flatten()
+        self.seats.values().flat_map(|entry| &entry.notifications)
     }
 
-    fn reinsert_timer(&self, notification: &ExtIdleNotificationV1) {
+    /// When `data`'s notification goes idle unless more activity comes.
+    fn deadline(&self, data: &IdleNotificationUserData) -> Instant {
+        let armed_at = *data.armed_at.lock().unwrap();
+        let last_activity = self.seats.get(&data.seat).and_then(|entry| entry.last_activity);
+        last_activity.map_or(armed_at, |t| t.max(armed_at)) + data.timeout
+    }
+
+    /// Restart `notification`'s countdown from now with a fresh timer.
+    fn arm(&self, notification: &ExtIdleNotificationV1) {
         let data = notification.data::<IdleNotificationUserData>().unwrap();
 
         if let Some(token) = data.take_timer_token() {
@@ -209,19 +258,25 @@ impl<D: IdleNotifierHandler> IdleNotifierState<D> {
             return;
         }
 
+        *data.armed_at.lock().unwrap() = Instant::now();
         let token = self
             .loop_handle
             .insert_source(calloop::timer::Timer::from_duration(data.timeout), {
                 let idle_notification = notification.clone();
                 move |_, _, state| {
+                    let notifier = state.idle_notifier_state();
                     let data = idle_notification.data::<IdleNotificationUserData>().unwrap();
 
-                    let is_inhibited = !data.ignore_inhibitor && state.idle_notifier_state().is_inhibited;
-                    let is_idle_already = data.is_idle();
-
-                    if !is_inhibited && !is_idle_already {
-                        idle_notification.idled();
-                        data.set_idle(true);
+                    let is_inhibited = !data.ignore_inhibitor && notifier.is_inhibited;
+                    if !is_inhibited {
+                        let deadline = notifier.deadline(data);
+                        if Instant::now() < deadline {
+                            return TimeoutAction::ToInstant(deadline);
+                        }
+                        if !data.is_idle() {
+                            idle_notification.idled();
+                            data.set_idle(true);
+                        }
                     }
 
                     data.set_timer_token(None);
@@ -244,7 +299,14 @@ impl<D: IdleNotifierHandler + SeatHandler> IdleNotifierState<D> {
     }
 }
 
-impl<D> GlobalDispatch2<ExtIdleNotifierV1, D> for GlobalData
+#[allow(missing_debug_implementations)]
+#[doc(hidden)]
+pub struct IdleNotifierGlobalData {
+    /// Filter whether the clients can view global.
+    filter: Box<dyn for<'c> Fn(&'c Client) -> bool + Send + Sync>,
+}
+
+impl<D> GlobalDispatch2<ExtIdleNotifierV1, D> for IdleNotifierGlobalData
 where
     D: Dispatch<ExtIdleNotifierV1, GlobalData>,
     D: IdleNotifierHandler,
@@ -260,6 +322,10 @@ where
     ) {
         data_init.init(resource, GlobalData);
     }
+
+    fn can_view(&self, client: &Client) -> bool {
+        (self.filter)(client)
+    }
 }
 
 impl<D> Dispatch2<ExtIdleNotifierV1, D> for GlobalData
@@ -272,65 +338,47 @@ where
         &self,
         state: &mut D,
         _client: &Client,
-        _resource: &ExtIdleNotifierV1,
+        resource: &ExtIdleNotifierV1,
         request: ext_idle_notifier_v1::Request,
         _dhandle: &DisplayHandle,
         data_init: &mut DataInit<'_, D>,
     ) {
-        match request {
+        let (id, timeout, seat, ignore_inhibitor) = match request {
             ext_idle_notifier_v1::Request::GetIdleNotification { id, timeout, seat } => {
-                let timeout = Duration::from_millis(timeout as u64);
-
-                let idle_notifier_state = state.idle_notifier_state();
-
-                let idle_notification = data_init.init(
-                    id,
-                    IdleNotificationUserData {
-                        seat: seat.clone(),
-                        is_idle: AtomicBool::new(false),
-                        timeout,
-                        timer_token: Mutex::new(None),
-                        ignore_inhibitor: false,
-                    },
-                );
-
-                idle_notifier_state.reinsert_timer(&idle_notification);
-
-                state
-                    .idle_notifier_state()
-                    .notifications
-                    .entry(seat)
-                    .or_default()
-                    .push(idle_notification);
+                (id, timeout, seat, false)
             }
             ext_idle_notifier_v1::Request::GetInputIdleNotification { id, timeout, seat } => {
-                let timeout = Duration::from_millis(timeout as u64);
-
-                let idle_notifier_state = state.idle_notifier_state();
-
-                let idle_notification = data_init.init(
-                    id,
-                    IdleNotificationUserData {
-                        seat: seat.clone(),
-                        is_idle: AtomicBool::new(false),
-                        timeout,
-                        timer_token: Mutex::new(None),
-                        ignore_inhibitor: true,
-                    },
-                );
-
-                idle_notifier_state.reinsert_timer(&idle_notification);
-
-                state
-                    .idle_notifier_state()
-                    .notifications
-                    .entry(seat)
-                    .or_default()
-                    .push(idle_notification);
+                (id, timeout, seat, true)
             }
-            ext_idle_notifier_v1::Request::Destroy => {}
+            ext_idle_notifier_v1::Request::Destroy => return,
             _ => unimplemented!(),
+        };
+
+        let idle_notifier_state = state.idle_notifier_state();
+        let held = idle_notifier_state
+            .notifications()
+            .filter(|n| n.id().same_client_as(&resource.id()))
+            .count();
+        if held >= MAX_NOTIFICATIONS_PER_CLIENT {
+            // The client is killed, so `id` may stay uninitialized.
+            resource.post_error(
+                0u32,
+                format!("more than {MAX_NOTIFICATIONS_PER_CLIENT} idle notifications"),
+            );
+            return;
         }
+
+        let idle_notification = data_init.init(
+            id,
+            IdleNotificationUserData::new(seat.clone(), timeout, ignore_inhibitor),
+        );
+        idle_notifier_state.arm(&idle_notification);
+        idle_notifier_state
+            .seats
+            .entry(seat)
+            .or_default()
+            .notifications
+            .push(idle_notification);
     }
 }
 
@@ -355,12 +403,15 @@ where
 
     fn destroyed(&self, state: &mut D, _client: ClientId, notification: &ExtIdleNotificationV1) {
         let state = state.idle_notifier_state();
-        if let Some(notifications) = state.notifications.get_mut(&self.seat) {
-            notifications.retain(|x| x != notification);
+        if let Some(token) = self.take_timer_token() {
+            state.loop_handle.remove(token);
+        }
+        if let Some(entry) = state.seats.get_mut(&self.seat) {
+            entry.notifications.retain(|x| x != notification);
         }
 
         state
-            .notifications
-            .retain(|seat, notifications| !notifications.is_empty() && seat.is_alive());
+            .seats
+            .retain(|seat, entry| !entry.notifications.is_empty() && seat.is_alive());
     }
 }
