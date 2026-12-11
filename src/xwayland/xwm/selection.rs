@@ -51,7 +51,7 @@ pub struct XWmSelection {
 /// The longest a read waits for the selection owner's answer.
 pub const PENDING_DEADLINE: Duration = Duration::from_secs(10);
 /// The most reads a selection keeps waiting on its owner; a new one ends the oldest.
-pub const PENDING_MAX: usize = 32;
+pub const PENDING_MAX: usize = 256;
 
 /// The reads of a selection asked of its X11 owner and not answered yet, by the window the answer
 /// comes to.
@@ -505,35 +505,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_silent_x11_owner_keeps_at_most_32_transfers() {
+    fn a_silent_x11_owner_keeps_at_most_256_transfers() {
         let start = Instant::now();
         let mut pending = Pending::default();
-        let mut readers = Vec::new();
-        for window in 0..100u32 {
-            let (reader, writer) = std::io::pipe().unwrap();
+        let mut readers = HashMap::new();
+        for window in 0..300u32 {
+            let writer = [0, 299].contains(&window).then(|| {
+                let (reader, writer) = std::io::pipe().unwrap();
+                readers.insert(window, reader);
+                OwnedFd::from(writer)
+            });
             let at = start + Duration::from_millis(window.into());
-            pending.insert_at(window, OwnedFd::from(writer), at);
-            readers.push(reader);
+            pending.insert_at(window, writer, at);
         }
         assert_eq!(pending.reads.len(), PENDING_MAX);
-        assert!(!pending.contains_key(&67) && pending.contains_key(&68) && pending.contains_key(&99));
+        assert!(!pending.contains_key(&43) && pending.contains_key(&44) && pending.contains_key(&299));
         let mut read = Vec::new();
         assert_eq!(
-            readers[0].read_to_end(&mut read).unwrap(),
+            readers.get_mut(&0).unwrap().read_to_end(&mut read).unwrap(),
             0,
             "the oldest read's pipe is closed"
         );
 
         assert!(pending.arm());
         assert!(!pending.arm(), "one timer per selection");
-        let next = pending.expire(start + PENDING_DEADLINE + Duration::from_millis(80));
-        assert_eq!(next, Some(start + PENDING_DEADLINE + Duration::from_millis(81)));
+        let next = pending.expire(start + PENDING_DEADLINE + Duration::from_millis(280));
+        assert_eq!(next, Some(start + PENDING_DEADLINE + Duration::from_millis(281)));
         assert_eq!(pending.reads.len(), 19);
         assert_eq!(pending.expire(start + PENDING_DEADLINE * 2), None);
         assert!(pending.reads.is_empty());
-        assert_eq!(readers[99].read_to_end(&mut read).unwrap(), 0);
+        assert_eq!(readers.get_mut(&299).unwrap().read_to_end(&mut read).unwrap(), 0);
         pending.disarm();
-        pending.insert(7, OwnedFd::from(std::io::pipe().unwrap().1));
+        pending.insert(7, None);
         assert!(pending.arm(), "a read after the timer stopped starts another");
     }
 }
