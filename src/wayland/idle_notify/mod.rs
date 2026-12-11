@@ -410,8 +410,7 @@ where
             entry.notifications.retain(|x| x != notification);
         }
 
-        state
-            .seats
-            .retain(|seat, entry| !entry.notifications.is_empty() && seat.is_alive());
+        // A dead seat's entry stays while it holds notifications: the per-client cap counts them.
+        state.seats.retain(|_, entry| !entry.notifications.is_empty());
     }
 }
