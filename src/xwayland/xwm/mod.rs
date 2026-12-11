@@ -669,16 +669,22 @@ pub(super) struct FocusReleaseHandle {
 }
 
 impl FocusReleaseHandle {
-    fn new(conn: &Arc<RustConnection>) -> std::io::Result<(Self, ping::PingSource)> {
+    /// Inserts the ping source that releases X11 focus into the loop.
+    fn register<D: 'static>(
+        conn: Weak<RustConnection>,
+        handle: &LoopHandle<'static, D>,
+    ) -> std::io::Result<Self> {
         let (signal, source) = ping::make_ping()?;
-        Ok((
-            Self {
-                pending: Arc::new(AtomicBool::new(false)),
-                signal,
-                conn: Arc::downgrade(conn),
-            },
-            source,
-        ))
+        let release = Self {
+            pending: Arc::new(AtomicBool::new(false)),
+            signal,
+            conn,
+        };
+        let mut dispatch = release.dispatcher();
+        handle
+            .insert_source(source, move |_, _, _| dispatch())
+            .map_err(|err| err.error)?;
+        Ok(release)
     }
 
     fn schedule(&self) {
@@ -711,8 +717,9 @@ impl FocusReleaseHandle {
 /// handle.
 struct LoopOps {
     remove: Box<dyn Fn(RegistrationToken)>,
-    /// Starts the timer that ends a selection's unanswered reads at their deadline.
-    expire: Box<dyn Fn(Weak<Mutex<PendingTransfers>>)>,
+    /// Starts the timer that ends a selection's unanswered reads at their deadline. False when no
+    /// timer could be inserted.
+    expire: Box<dyn Fn(Weak<Mutex<PendingTransfers>>) -> bool>,
 }
 
 impl fmt::Debug for LoopOps {
@@ -722,8 +729,9 @@ impl fmt::Debug for LoopOps {
 }
 
 impl LoopOps {
-    fn new<D: 'static>(handle: &LoopHandle<'static, D>) -> Self {
+    fn new<D: 'static>(handle: &LoopHandle<'static, D>, conn: &Arc<RustConnection>) -> Self {
         let weak = handle.downgrade();
+        let conn = Arc::downgrade(conn);
         let remove = {
             let weak = weak.clone();
             Box::new(move |token| {
@@ -733,24 +741,35 @@ impl LoopOps {
             })
         };
         let expire = Box::new(move |pending: Weak<Mutex<PendingTransfers>>| {
-            let Some(handle) = weak.upgrade() else { return };
+            let Some(handle) = weak.upgrade() else {
+                return false;
+            };
             let timer = Timer::from_duration(PENDING_DEADLINE);
+            let conn = conn.clone();
             let inserted = handle.insert_source(timer, move |_, _, _| {
                 let Some(pending) = pending.upgrade() else {
                     return TimeoutAction::Drop;
                 };
-                let mut pending = pending.lock().unwrap();
-                match pending.expire(Instant::now()) {
-                    Some(next) => TimeoutAction::ToInstant(next),
-                    None => {
-                        pending.disarm();
-                        TimeoutAction::Drop
+                let action = {
+                    let mut pending = pending.lock().unwrap();
+                    match pending.expire(Instant::now()) {
+                        Some(next) => TimeoutAction::ToInstant(next),
+                        None => {
+                            pending.disarm();
+                            TimeoutAction::Drop
+                        }
                     }
+                };
+                // The expired reads' windows queued their DestroyWindow.
+                if let Some(conn) = conn.upgrade() {
+                    let _ = conn.flush();
                 }
+                action
             });
-            if let Err(err) = inserted {
+            if let Err(err) = &inserted {
                 warn!(?err, "Unable to time out selection reads");
             }
+            inserted.is_ok()
         });
         Self { remove, expire }
     }
@@ -1098,9 +1117,8 @@ impl X11Wm {
         let dnd = XWmDnd::new(&conn, &screen, &atoms)?;
         let wm_window = OwnedX11Window::new(win, &conn);
 
-        let (focus_release, focus_release_source) = FocusReleaseHandle::new(&conn)?;
-        let mut release = focus_release.dispatcher();
-        handle.insert_source(focus_release_source, move |_, _, _| release())?;
+        let focus_release = FocusReleaseHandle::register(Arc::downgrade(&conn), &handle)?;
+        let loop_ops = LoopOps::new(&handle, &conn);
 
         drop(_guard);
         let wm = Self {
@@ -1125,7 +1143,7 @@ impl X11Wm {
             client_list_stacking: Vec::new(),
             is_showing_desktop: false,
             focus_release,
-            loop_ops: LoopOps::new(&handle),
+            loop_ops,
             span,
         };
 
@@ -1486,16 +1504,19 @@ impl X11Wm {
             self.atoms._WL_SELECTION,
             x11rb::CURRENT_TIME,
         )?;
-        self.conn.flush()?;
 
-        let mut pending = selection.pending_transfers.lock().unwrap();
-        pending.insert(
-            incoming_window,
-            (OwnedX11Window::new(incoming_window, &self.conn), fd),
-        );
-        if pending.arm() {
-            (self.loop_ops.expire)(Arc::downgrade(&selection.pending_transfers));
+        {
+            let mut pending = selection.pending_transfers.lock().unwrap();
+            pending.insert(
+                incoming_window,
+                (OwnedX11Window::new(incoming_window, &self.conn), fd),
+            );
+            if pending.arm() && !(self.loop_ops.expire)(Arc::downgrade(&selection.pending_transfers)) {
+                pending.disarm();
+            }
         }
+        // After the insert, so a read it evicted sends its DestroyWindow too.
+        self.conn.flush()?;
         Ok(())
     }
 
@@ -3047,4 +3068,21 @@ fn atom_from_mime(
             .reply_unchecked()?
             .map(|reply| reply.atom),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_focus_release_source_closes_with_its_last_ping() {
+        let mut event_loop = calloop::EventLoop::<()>::try_new().unwrap();
+        let release = FocusReleaseHandle::register(Weak::new(), &event_loop.handle()).unwrap();
+        let callback = Arc::downgrade(&release.pending);
+        drop(release);
+        event_loop
+            .dispatch(Some(std::time::Duration::ZERO), &mut ())
+            .unwrap();
+        assert!(callback.upgrade().is_none(), "the source's callback is dropped");
+    }
 }
