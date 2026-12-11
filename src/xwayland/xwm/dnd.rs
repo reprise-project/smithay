@@ -1,8 +1,6 @@
 use std::{
     any::Any,
-    cmp,
-    collections::HashMap,
-    fmt,
+    cmp, fmt,
     os::fd::OwnedFd,
     sync::{
         Arc, Mutex, Weak,
@@ -42,7 +40,10 @@ use crate::{
     utils::{IsAlive, Logical, Point, Serial},
     xwayland::{
         X11Surface, XwmHandler,
-        xwm::{Atoms, OwnedX11Window, XwmId, atom_from_mime, mime_from_atom, selection::XWmSelection},
+        xwm::{
+            Atoms, OwnedX11Window, XwmId, atom_from_mime, mime_from_atom,
+            selection::{PendingTransfers, XWmSelection},
+        },
     },
 };
 
@@ -717,7 +718,7 @@ pub struct XwmActiveDrag {
     owner: X11Window,
 
     state: Arc<Mutex<XwmSourceState>>,
-    pending_transfers: Arc<Mutex<HashMap<X11Window, (OwnedX11Window, OwnedFd)>>>,
+    pending_transfers: Arc<Mutex<PendingTransfers>>,
 }
 
 #[derive(Debug)]
@@ -729,7 +730,7 @@ pub struct XwmDndSource {
     target: OwnedX11Window,
 
     state: Arc<Mutex<XwmSourceState>>,
-    pending_transfers: Arc<Mutex<HashMap<X11Window, (OwnedX11Window, OwnedFd)>>>,
+    pending_transfers: Arc<Mutex<PendingTransfers>>,
 }
 
 impl Drop for XwmDndSource {
