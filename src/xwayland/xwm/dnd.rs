@@ -38,6 +38,7 @@ use crate::{
         pointer::Focus,
     },
     utils::{IsAlive, Logical, Point, Serial},
+    wayland::selection::{MAX_MIME_TYPE_LEN, MAX_MIME_TYPES},
     xwayland::{
         X11Surface, XwmHandler,
         xwm::{
@@ -447,7 +448,7 @@ impl XWmDnd {
                         self.selection.atoms.XdndTypeList,
                         AtomEnum::ANY,
                         0,
-                        0x1fffffff,
+                        MAX_MIME_TYPES as u32,
                     )?
                     .reply()?;
                 let Some(values) = reply.value32() else {
@@ -458,6 +459,7 @@ impl XWmDnd {
                     .flat_map(|atom| {
                         mime_from_atom(atom, &self.selection.conn, &self.selection.atoms).transpose()
                     })
+                    .filter(|mime| mime.as_ref().map_or(true, |m| m.len() <= MAX_MIME_TYPE_LEN))
                     .collect::<Result<Vec<_>, _>>()?
             };
 

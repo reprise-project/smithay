@@ -6,10 +6,10 @@ use wayland_server::backend::ClientId;
 
 use crate::input::Seat;
 use crate::wayland::Dispatch2;
-use crate::wayland::selection::SelectionTarget;
 use crate::wayland::selection::offer::OfferReplySource;
 use crate::wayland::selection::seat_data::SeatData;
 use crate::wayland::selection::source::SelectionSourceProvider;
+use crate::wayland::selection::{SelectionTarget, takes_mime_type};
 
 use wayland_protocols::ext::data_control::v1::server::ext_data_control_source_v1::{
     self, ExtDataControlSourceV1,
@@ -47,17 +47,20 @@ where
 {
     fn request(
         &self,
-        _state: &mut D,
+        state: &mut D,
         _client: &wayland_server::Client,
-        _resource: &ExtDataControlSourceV1,
+        resource: &ExtDataControlSourceV1,
         request: <ExtDataControlSourceV1 as wayland_server::Resource>::Request,
         _dhandle: &DisplayHandle,
         _data_init: &mut wayland_server::DataInit<'_, D>,
     ) {
         match request {
             ext_data_control_source_v1::Request::Offer { mime_type } => {
+                let used = state.data_control_state().used_sources.contains_key(resource);
                 let mut data = self.inner.lock().unwrap();
-                data.mime_types.push(mime_type);
+                if takes_mime_type(&data.mime_types, &mime_type, used) {
+                    data.mime_types.push(mime_type);
+                }
             }
             ext_data_control_source_v1::Request::Destroy => (),
             _ => unreachable!(),
