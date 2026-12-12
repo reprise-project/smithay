@@ -473,7 +473,7 @@ impl X11Surface {
                 .map(|s| s.load(Ordering::Acquire))
                 .unwrap_or(1.);
             let logical_rect = rect.unwrap_or(state.last_configure);
-            let rect = logical_rect.to_client_precise_round(client_scale);
+            let rect = super::x_geometry(logical_rect, client_scale);
             let aux = ConfigureWindowAux::default()
                 .x(rect.loc.x)
                 .y(rect.loc.y)
