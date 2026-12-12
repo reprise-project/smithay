@@ -342,13 +342,15 @@ impl XWmDnd {
                     .take()
                     .or(pos_update.then_some(offer_state.last_pos))
                 {
-                    let location = (window.last_configure().loc + pos.to_i32_round())
-                        .to_client_precise_round::<_, i32>(client_scale.load(Ordering::Acquire));
+                    let location = xdnd_root_position(
+                        window.last_configure().loc + pos.to_i32_round(),
+                        client_scale.load(Ordering::Acquire),
+                    );
 
                     let data = [
                         *self.selection.window,
                         0,
-                        ((location.x << 16) | location.y) as u32,
+                        location,
                         CURRENT_TIME,
                         offer_state.preferred_action.to_x(atoms),
                     ];
@@ -907,6 +909,13 @@ pub struct XwmOfferData<S: Source> {
     source: Arc<S>,
 }
 
+/// XdndPosition's `(x << 16) | y` root position in X pixels at `client_scale`, each half saturated to 16 bits.
+fn xdnd_root_position(location: Point<i32, Logical>, client_scale: f64) -> u32 {
+    let location = location.to_client_precise_round::<_, i32>(client_scale);
+    let half = |v: i32| v.clamp(i16::MIN.into(), i16::MAX.into()) as i16 as u16 as u32;
+    (half(location.x) << 16) | half(location.y)
+}
+
 fn get_proxy_window(
     window: X11Window,
     conn: &impl ConnectionExt,
@@ -1102,13 +1111,15 @@ impl<D: XwmHandler + SeatHandler> DndFocus<D> for X11Surface {
 
         let Some(xwm_id) = self.xwm_id() else { return };
         let xwm = data.xwm_state(xwm_id);
-        let location = (self.last_configure().loc + location.to_i32_round())
-            .to_client_precise_round::<_, i32>(xwm.client_scale.load(Ordering::Acquire));
+        let location = xdnd_root_position(
+            self.last_configure().loc + location.to_i32_round(),
+            xwm.client_scale.load(Ordering::Acquire),
+        );
 
         let data = [
             *xwm.dnd.selection.window,
             0,
-            ((location.x << 16) | location.y) as u32,
+            location,
             CURRENT_TIME,
             preferred.to_x(&xwm.atoms),
         ];
@@ -1221,5 +1232,25 @@ impl<S: Source> OfferData for XwmOfferData<S> {
     fn validated(&self) -> bool {
         let state = self.state.lock().unwrap();
         state.active && state.preferred_action != DndAction::None && state.client_accepts
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::xdnd_root_position;
+
+    #[test]
+    fn xdnd_root_position_packs_x_pixels_saturated_to_16_bits() {
+        assert_eq!(xdnd_root_position((100, 50).into(), 2.), (200 << 16) | 100);
+        assert_eq!(
+            xdnd_root_position((20_000, -20_000).into(), 2.),
+            (0x7fff << 16) | 0x8000,
+            "past 16384 layout pixels at scale 2 saturates each half"
+        );
+        assert_eq!(
+            xdnd_root_position((10, -1).into(), 1.),
+            (10 << 16) | 0xffff,
+            "a negative y stays in its own half"
+        );
     }
 }
