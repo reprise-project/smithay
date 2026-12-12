@@ -457,6 +457,7 @@ where
                             states.data_map.insert_if_missing_threadsafe(|| {
                                 Mutex::new(CursorImageAttributes {
                                     hotspot: (0, 0).into(),
+                                    exact_hotspot: (0.0, 0.0).into(),
                                 })
                             });
 
@@ -466,18 +467,19 @@ where
                                 .client_scale
                                 .load(Ordering::Acquire);
 
-                            let hotspot = Point::<i32, ClientCoords>::from((hotspot_x, hotspot_y))
+                            let exact_hotspot = Point::<i32, ClientCoords>::from((hotspot_x, hotspot_y))
                                 .to_f64()
-                                .to_logical(client_scale)
-                                .to_i32_round();
+                                .to_logical(client_scale);
 
-                            states
+                            *states
                                 .data_map
                                 .get::<Mutex<CursorImageAttributes>>()
                                 .unwrap()
                                 .lock()
-                                .unwrap()
-                                .hotspot = hotspot;
+                                .unwrap() = CursorImageAttributes {
+                                hotspot: exact_hotspot.to_i32_round(),
+                                exact_hotspot,
+                            };
                         });
 
                         CursorImageStatus::Surface(surface)
