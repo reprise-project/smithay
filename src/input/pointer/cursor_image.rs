@@ -11,6 +11,9 @@ use std::sync::Mutex;
 pub struct CursorImageAttributes {
     /// Location of the hotspot of the pointer in the surface
     pub hotspot: Point<i32, Logical>,
+    /// The hotspot before rounding to whole logical pixels: a scaled client's (such as
+    /// Xwayland's) odd hotspot lies between them
+    pub exact_hotspot: Point<f64, Logical>,
 }
 
 /// Data associated with XDG toplevel surface  
