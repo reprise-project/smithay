@@ -2057,12 +2057,8 @@ where
                         xwm.sequences_to_ignore
                             .push(Reverse(cookie.sequence_number() as u16));
 
-                        conn.reparent_window(
-                            n.window,
-                            xwm.screen.root,
-                            state.last_configure.loc.x as i16,
-                            state.last_configure.loc.y as i16,
-                        )?;
+                        let at = x_geometry(state.last_configure, xwm.client_scale.load(Ordering::Acquire));
+                        conn.reparent_window(n.window, xwm.screen.root, at.loc.x as i16, at.loc.y as i16)?;
                         if let Some(frame) = state.mapped_onto.take() {
                             conn.destroy_window(frame)?;
                         }
@@ -3014,6 +3010,17 @@ where
     Ok(())
 }
 
+/// `rect` in X pixels at `client_scale`, saturated to X's 16-bit origin and a size of 1..=65535.
+pub(crate) fn x_geometry(rect: Rectangle<i32, Logical>, client_scale: f64) -> Rectangle<i32, Client> {
+    let rect = rect.to_client_precise_round::<_, i32>(client_scale);
+    let pos = |v: i32| v.clamp(i16::MIN.into(), i16::MAX.into());
+    let len = |v: i32| v.clamp(1, u16::MAX.into());
+    Rectangle::new(
+        (pos(rect.loc.x), pos(rect.loc.y)).into(),
+        (len(rect.size.w), len(rect.size.h)).into(),
+    )
+}
+
 fn send_configure_notify(
     conn: &RustConnection,
     win: &X11Window,
@@ -3075,6 +3082,24 @@ fn atom_from_mime(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn x_geometry_saturates_after_the_client_scale() {
+        fn rect<K>(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, K> {
+            Rectangle::new((x, y).into(), (w, h).into())
+        }
+        let x = |r: Rectangle<i32, Logical>, scale| x_geometry(r, scale);
+        assert_eq!(x(rect(100, -50, 300, 200), 2.), rect(200, -100, 600, 400));
+        assert_eq!(
+            x(rect(20_000, -20_000, 40_000, 0), 2.),
+            rect(32767, -32768, 65535, 1),
+            "past 16384 layout pixels at scale 2 saturates in X pixels"
+        );
+        assert_eq!(
+            x(rect(i32::MAX, i32::MIN, i32::MAX, 0), 1.),
+            rect(32767, -32768, 65535, 1)
+        );
+    }
 
     #[test]
     fn the_focus_release_source_closes_with_its_last_ping() {
