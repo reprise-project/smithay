@@ -42,6 +42,9 @@ pub enum ConstraintRemove {
     /// Client call destroy
     Destroyed(PointerConstraint),
     /// Compositor pointer leave surface
+    ///
+    /// The constraint is deactivated after the handler returns, so
+    /// [`with_pointer_constraint`] still reaches a oneshot one.
     PointerLeave(Option<RegionAttributes>),
 }
 
@@ -226,7 +229,7 @@ impl PointerConstraint {
         })
     }
 
-    fn id(&self) -> ObjectId {
+    pub(crate) fn id(&self) -> ObjectId {
         match self {
             PointerConstraint::Confined(confined) => confined.handle.id(),
             PointerConstraint::Locked(locked) => locked.handle.id(),
@@ -707,6 +710,7 @@ mod tests {
         seat: SeatState<Self>,
         new_constraints: usize,
         destroyed: Vec<ObjectId>,
+        left_hints: Vec<Option<Point<f64, Logical>>>,
         manager: ZwpPointerConstraintsV1,
         surface: WlSurface,
         pointer: PointerHandle<Self>,
@@ -742,9 +746,21 @@ mod tests {
             assert!(with_pointer_constraint(surface, pointer, |c| c.is_some()));
             self.new_constraints += 1;
         }
-        fn remove_constraint(&mut self, _: &WlSurface, _: &PointerHandle<Self>, reason: ConstraintRemove) {
-            if let ConstraintRemove::Destroyed(c) = reason {
-                self.destroyed.push(c.id());
+        fn remove_constraint(
+            &mut self,
+            surface: &WlSurface,
+            pointer: &PointerHandle<Self>,
+            reason: ConstraintRemove,
+        ) {
+            match reason {
+                ConstraintRemove::Destroyed(c) => self.destroyed.push(c.id()),
+                ConstraintRemove::PointerLeave(_) => {
+                    let hint = with_pointer_constraint(surface, pointer, |c| match c.as_deref() {
+                        Some(PointerConstraint::Locked(lock)) => lock.cursor_position_hint(),
+                        _ => None,
+                    });
+                    self.left_hints.push(hint);
+                }
             }
         }
     }
@@ -762,6 +778,7 @@ mod tests {
                 seat: SeatState::new(),
                 new_constraints: 0,
                 destroyed: Vec::new(),
+                left_hints: Vec::new(),
                 manager: client.create_resource::<_, _, Self>(&dh, 1, GlobalData).unwrap(),
                 surface: SurfaceUserData::test_surface::<Self>(&client, &dh),
                 pointer: PointerHandle::new(),
@@ -832,6 +849,25 @@ mod tests {
                 assert!(with_pointer_constraint(surface, pointer, |c| c.is_none()));
             });
         }
+    }
+
+    #[test]
+    fn a_oneshot_lock_is_readable_as_the_pointer_leaves_and_gone_after() {
+        use crate::{backend::input::InputTime, input::pointer::PointerTarget, utils::SERIAL_COUNTER};
+        TestState::with_client(|state, client, dh, _| {
+            let seat = state.seat.new_seat("test");
+            state.pointer = seat.clone().add_pointer();
+            let (surface, pointer) = (&state.surface.clone(), &state.pointer.clone());
+            let id = state.add(client, dh, true);
+            set_cursor_position_hint(surface, pointer, &id, (5., 6.).into(), 1.);
+            commit_hook(state, dh, surface);
+            with_pointer_constraint(surface, pointer, |c| c.unwrap().activate());
+
+            let serial = SERIAL_COUNTER.next_serial();
+            PointerTarget::leave(surface, &seat, state, serial, InputTime::now());
+            assert_eq!(state.left_hints, [Some(Point::from((5., 6.)))]);
+            assert!(with_pointer_constraint(surface, pointer, |c| c.is_none()));
+        });
     }
 
     #[test]

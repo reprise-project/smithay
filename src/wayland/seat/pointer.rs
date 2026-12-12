@@ -281,20 +281,18 @@ where
             pointer.arc.wp_pointer_gestures.leave::<D>(self, serial, time);
             pointer.arc.wl_pointer.leave(self, serial, time);
 
-            if let Some(region) = with_pointer_constraint(self, &pointer, |constraint| {
-                if let Some(constraint) = constraint {
-                    if constraint.is_active() {
-                        let region = constraint.region().cloned();
-                        constraint.deactivate();
-                        Some(region)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            }) {
+            let left = with_pointer_constraint(self, &pointer, |constraint| {
+                (constraint.filter(|c| c.is_active())).map(|c| (c.id(), c.region().cloned()))
+            });
+            if let Some((id, region)) = left {
+                // Deactivating destroys a oneshot constraint, so the handler runs first and can
+                // still read it, such as a lock's cursor position hint.
                 data.remove_constraint(self, &pointer, ConstraintRemove::PointerLeave(region));
+                with_pointer_constraint(self, &pointer, |constraint| {
+                    if let Some(constraint) = constraint.filter(|c| c.id() == id) {
+                        constraint.deactivate();
+                    }
+                });
             }
         }
 
