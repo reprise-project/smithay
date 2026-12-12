@@ -6,10 +6,12 @@ use std::{
     collections::{HashMap, hash_map},
     ops,
     sync::{
-        Mutex, Weak,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
     },
 };
+
+use portable_atomic::AtomicF64;
 
 use wayland_protocols::wp::pointer_constraints::zv1::server::{
     zwp_confined_pointer_v1::{self, ZwpConfinedPointerV1},
@@ -28,7 +30,7 @@ use crate::{
         SeatHandler,
         pointer::{PointerHandle, PointerRc},
     },
-    utils::{Logical, Point},
+    utils::{Client as ClientCoords, Logical, Point},
     wayland::{Dispatch2, GlobalData, GlobalDispatch2, seat::PointerUserData},
 };
 
@@ -305,6 +307,7 @@ impl PointerConstraintsState {
 pub struct PointerConstraintUserData<D: SeatHandler> {
     surface: WlSurface,
     arc: Weak<PointerRc<D>>,
+    client_scale: Arc<AtomicF64>,
 }
 
 struct PointerConstraintData<D: SeatHandler + 'static> {
@@ -410,8 +413,10 @@ fn set_cursor_position_hint<D: SeatHandler + 'static>(
     surface: &WlSurface,
     pointer: &PointerHandle<D>,
     id: &ObjectId,
-    hint: Point<f64, Logical>,
+    hint: Point<f64, ClientCoords>,
+    client_scale: f64,
 ) {
+    let hint = hint.to_logical(client_scale);
     with_matching_constraint(surface, pointer, id, |entry| {
         if let PointerConstraint::Locked(locked) = entry.into_mut() {
             locked.pending_cursor_position_hint = Some(hint);
@@ -497,12 +502,14 @@ where
                 lifetime,
             } => {
                 let region = region.as_ref().map(compositor::get_region_attributes);
-                let arc = pointer.data::<PointerUserData<D>>().unwrap().arc.clone();
+                let data = pointer.data::<PointerUserData<D>>().unwrap();
+                let arc = data.arc.clone();
                 let handle = data_init.init(
                     id,
                     PointerConstraintUserData {
                         surface: surface.clone(),
                         arc: arc.clone(),
+                        client_scale: data.client_scale.clone(),
                     },
                 );
                 if let Some(arc) = arc.upgrade() {
@@ -524,12 +531,14 @@ where
                 lifetime,
             } => {
                 let region = region.as_ref().map(compositor::get_region_attributes);
-                let arc = pointer.data::<PointerUserData<D>>().unwrap().arc.clone();
+                let data = pointer.data::<PointerUserData<D>>().unwrap();
+                let arc = data.arc.clone();
                 let handle = data_init.init(
                     id,
                     PointerConstraintUserData {
                         surface: surface.clone(),
                         arc: arc.clone(),
+                        client_scale: data.client_scale.clone(),
                     },
                 );
                 if let Some(arc) = arc.upgrade() {
@@ -633,6 +642,7 @@ where
                     pointer,
                     &locked_pointer.id(),
                     (surface_x, surface_y).into(),
+                    self.client_scale.load(Ordering::Acquire),
                 );
             }
             zwp_locked_pointer_v1::Request::SetRegion { region } => {
@@ -764,7 +774,12 @@ mod tests {
         fn add(&mut self, client: &Client, dh: &DisplayHandle, locked: bool) -> ObjectId {
             let surface = self.surface.clone();
             let arc = Arc::downgrade(&self.pointer.arc);
-            let data = PointerConstraintUserData { surface, arc };
+            let client_scale = Arc::new(AtomicF64::new(1.));
+            let data = PointerConstraintUserData {
+                surface,
+                arc,
+                client_scale,
+            };
             let lifetime = WEnum::Value(Lifetime::Oneshot);
             let region = Some(RegionAttributes::default());
             let constraint = if locked {
@@ -796,9 +811,9 @@ mod tests {
                 let live = state.add(client, dh, new_locked);
                 for (id, locked) in [(&stale, old_locked), (&live, new_locked)] {
                     set_region(surface, pointer, id, None);
-                    let hint = (5., 6.).into();
+                    let hint = Point::from((5., 6.));
                     if locked {
-                        set_cursor_position_hint(surface, pointer, id, hint);
+                        set_cursor_position_hint(surface, pointer, id, (5., 6.).into(), 1.);
                     }
                     commit_hook(state, dh, surface);
                     with_pointer_constraint(surface, pointer, |c| {
@@ -817,6 +832,22 @@ mod tests {
                 assert!(with_pointer_constraint(surface, pointer, |c| c.is_none()));
             });
         }
+    }
+
+    #[test]
+    fn a_cursor_position_hint_maps_through_the_client_scale() {
+        TestState::with_client(|state, client, dh, _| {
+            let (surface, pointer) = (&state.surface.clone(), &state.pointer.clone());
+            let id = state.add(client, dh, true);
+            set_cursor_position_hint(surface, pointer, &id, (300., 51.).into(), 2.);
+            commit_hook(state, dh, surface);
+            with_pointer_constraint(surface, pointer, |c| {
+                let PointerConstraint::Locked(lock) = &*c.unwrap() else {
+                    panic!("a locked pointer");
+                };
+                assert_eq!(lock.cursor_position_hint(), Some(Point::from((150., 25.5))));
+            });
+        });
     }
 
     #[test]
