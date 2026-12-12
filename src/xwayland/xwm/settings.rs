@@ -209,8 +209,8 @@ impl XSettings {
             self.atoms._XSETTINGS_SETTINGS,
             self.atoms._XSETTINGS_SETTINGS,
             &self.serialize(),
-        )
-        .map(|_| ())
+        )?;
+        conn.flush()
     }
 }
 
