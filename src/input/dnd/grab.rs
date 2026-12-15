@@ -493,6 +493,8 @@ where
             return;
         }
 
+        // The client that got the touch's down ends its sequence, so its next touch starts afresh.
+        handle.up(data, event);
         // the user dropped, proceed to the drop
         self.should_drop = true;
         handle.unset_grab(self, data);
@@ -527,6 +529,7 @@ where
     }
 
     fn cancel(&mut self, data: &mut D, handle: &mut TouchInnerHandle<'_, D>) {
+        handle.cancel(data);
         handle.unset_grab(self, data);
     }
 
