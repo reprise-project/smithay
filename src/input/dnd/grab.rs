@@ -489,12 +489,12 @@ where
     }
 
     fn up(&mut self, data: &mut D, handle: &mut TouchInnerHandle<'_, D>, event: &UpEvent) {
+        // Each finger's client hears its up, so no touch sequence outlives the drag.
+        handle.up(data, event);
         if event.slot != self.start_data().slot {
             return;
         }
 
-        // The client that got the touch's down ends its sequence, so its next touch starts afresh.
-        handle.up(data, event);
         // the user dropped, proceed to the drop
         self.should_drop = true;
         handle.unset_grab(self, data);
@@ -508,6 +508,7 @@ where
         event: &TouchMotionEvent,
     ) {
         if event.slot != self.start_data().slot {
+            handle.motion(data, None, event);
             return;
         }
 
