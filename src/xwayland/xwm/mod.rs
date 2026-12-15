@@ -293,6 +293,9 @@ mod atoms {
             _NET_WM_SYNC_REQUEST_COUNTER,
             _NET_SHOWING_DESKTOP,
             _NET_WM_DESKTOP,
+            _NET_NUMBER_OF_DESKTOPS,
+            _NET_CURRENT_DESKTOP,
+            _NET_DESKTOP_NAMES,
             _NET_SUPPORTING_WM_CHECK,
             _XSETTINGS_SETTINGS,
             _XWAYLAND_ALLOW_COMMITS,
@@ -528,6 +531,12 @@ pub trait XwmHandler {
         let _ = (xwm, window, assignment);
     }
 
+    /// A client (a pager) asks to show the space at `index`, through a `_NET_CURRENT_DESKTOP`
+    /// message to the root window.
+    fn current_space_request(&mut self, xwm: XwmId, index: u32, timestamp: u32) {
+        let _ = (xwm, index, timestamp);
+    }
+
     /// Window requests to be resized.
     ///
     /// The window will be holding a grab on the mouse button provided and requests
@@ -655,6 +664,7 @@ pub struct X11Wm {
     client_list_stacking: Vec<X11Window>,
 
     is_showing_desktop: bool,
+    spaces_advertised: bool,
 
     pub(super) focus_release: FocusReleaseHandle,
     loop_ops: LoopOps,
@@ -1156,6 +1166,7 @@ impl X11Wm {
             client_list: Vec::new(),
             client_list_stacking: Vec::new(),
             is_showing_desktop: false,
+            spaces_advertised: false,
             focus_release,
             loop_ops,
             span,
@@ -1658,6 +1669,55 @@ impl X11Wm {
         }
 
         Ok(())
+    }
+
+    /// Publishes the compositor's spaces on the root window: `_NET_NUMBER_OF_DESKTOPS`,
+    /// `_NET_CURRENT_DESKTOP` and `_NET_DESKTOP_NAMES` (one name per space, in order).
+    ///
+    /// The first call also adds these atoms to `_NET_SUPPORTED`. Afterwards a client's
+    /// `_NET_CURRENT_DESKTOP` message reaches [`XwmHandler::current_space_request`].
+    pub fn set_spaces(&mut self, count: u32, current: u32, names: &[&str]) -> Result<(), ConnectionError> {
+        let root = self.screen.root;
+        self.conn.change_property32(
+            PropMode::REPLACE,
+            root,
+            self.atoms._NET_NUMBER_OF_DESKTOPS,
+            AtomEnum::CARDINAL,
+            &[count],
+        )?;
+        self.conn.change_property32(
+            PropMode::REPLACE,
+            root,
+            self.atoms._NET_CURRENT_DESKTOP,
+            AtomEnum::CARDINAL,
+            &[current],
+        )?;
+        let names: Vec<u8> = names
+            .iter()
+            .flat_map(|n| n.bytes().filter(|&b| b != 0).chain([0]))
+            .collect();
+        self.conn.change_property8(
+            PropMode::REPLACE,
+            root,
+            self.atoms._NET_DESKTOP_NAMES,
+            self.atoms.UTF8_STRING,
+            &names,
+        )?;
+        if !self.spaces_advertised {
+            self.conn.change_property32(
+                PropMode::APPEND,
+                root,
+                self.atoms._NET_SUPPORTED,
+                AtomEnum::ATOM,
+                &[
+                    self.atoms._NET_NUMBER_OF_DESKTOPS,
+                    self.atoms._NET_CURRENT_DESKTOP,
+                    self.atoms._NET_DESKTOP_NAMES,
+                ],
+            )?;
+            self.spaces_advertised = true;
+        }
+        self.conn.flush()
     }
 
     /// Returns the state of the "showing desktop" flag
@@ -2908,6 +2968,11 @@ where
                         drop(_guard);
                         state.space_assignment_request(xwm_id, surface, assignment);
                     }
+                }
+                x if x == xwm.atoms._NET_CURRENT_DESKTOP && xwm.spaces_advertised => {
+                    let data = msg.data.as_data32();
+                    drop(_guard);
+                    state.current_space_request(xwm_id, data[0], data[1]);
                 }
                 x if x == xwm.atoms.WM_PROTOCOLS => {
                     let data = msg.data.as_data32();
