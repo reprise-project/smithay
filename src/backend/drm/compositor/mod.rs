@@ -4355,6 +4355,9 @@ where
     let bo_len = bo_stride * bo.height() as usize;
 
     let mut copy_to_bo = |src: &[u8], src_stride: usize, src_bpp: usize, src_width: i32, src_height: i32| {
+        if !cursor_copy_shows_whole_source(element_src, Size::from((src_width, src_height)), cursor_size) {
+            return false;
+        }
         if src_stride == bo_stride && src.len() <= bo_len {
             bo.write(src).is_ok()
         } else {
@@ -4424,6 +4427,49 @@ where
             copy_to_bo(memory, memory.stride() as usize, bpp, size.w, size.h)
         }
         UnderlyingStorage::SolidColor(_) => false,
+    }
+}
+
+/// Whether copying the whole source buffer draws the element: a viewport can be
+/// 1:1 at the origin and still crop the buffer, and the buffer must fit the plane.
+fn cursor_copy_shows_whole_source(
+    element_src: Rectangle<f64, BufferCoords>,
+    src_size: Size<i32, BufferCoords>,
+    cursor_size: Size<i32, Physical>,
+) -> bool {
+    src_size.w > 0
+        && src_size.h > 0
+        && element_src == Rectangle::from_size(src_size).to_f64()
+        && src_size.w <= cursor_size.w
+        && src_size.h <= cursor_size.h
+}
+
+#[cfg(test)]
+mod cursor_copy_tests {
+    use super::*;
+
+    #[test]
+    fn copy_requires_the_whole_source_to_match_the_element_and_fit_the_plane() {
+        let plane = Size::<i32, Physical>::from((64, 64));
+        let source = Size::<i32, BufferCoords>::from((64, 64));
+        let whole = Rectangle::from_size(source).to_f64();
+        assert!(cursor_copy_shows_whole_source(whole, source, plane));
+
+        let cropped = Rectangle::from_size(Size::<f64, BufferCoords>::from((32.0, 32.0)));
+        assert!(!cursor_copy_shows_whole_source(cropped, source, plane));
+
+        let larger = Size::<i32, BufferCoords>::from((72, 72));
+        assert!(!cursor_copy_shows_whole_source(whole, larger, plane));
+        assert!(!cursor_copy_shows_whole_source(
+            Rectangle::from_size(larger).to_f64(),
+            larger,
+            plane
+        ));
+        assert!(!cursor_copy_shows_whole_source(
+            Rectangle::from_size(Size::<f64, BufferCoords>::from((0.0, 0.0))),
+            Size::from((0, 0)),
+            plane
+        ));
     }
 }
 
