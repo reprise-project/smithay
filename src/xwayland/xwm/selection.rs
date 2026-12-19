@@ -14,9 +14,9 @@ use x11rb::{
     protocol::{
         xfixes::{ConnectionExt as _, SelectionEventMask},
         xproto::{
-            Atom, AtomEnum, ConnectionExt as _, CreateWindowAux, EventMask, GetPropertyReply, PropMode,
-            SELECTION_NOTIFY_EVENT, Screen, SelectionNotifyEvent, SelectionRequestEvent, Window as X11Window,
-            WindowClass,
+            Atom, AtomEnum, ChangeWindowAttributesAux, ConnectionExt as _, CreateWindowAux, EventMask,
+            GetPropertyReply, PropMode, SELECTION_NOTIFY_EVENT, Screen, SelectionNotifyEvent,
+            SelectionRequestEvent, Window as X11Window, WindowClass,
         },
     },
     rust_connection::RustConnection,
@@ -387,6 +387,7 @@ pub fn read_selection_callback(
                 requestor = transfer.request.requestor,
                 "Transfer became incremental",
             );
+            watch_property_deletes(conn, transfer.request.requestor)?;
             conn.change_property32(
                 PropMode::REPLACE,
                 transfer.request.requestor,
@@ -433,6 +434,20 @@ pub fn read_selection_callback(
     } else {
         Ok(OutgoingAction::WaitForReadable)
     } // nothing to be done, buffered the bytes
+}
+
+/// An incremental transfer sends each chunk once the requestor deletes the property, so the
+/// window manager needs its PropertyNotify events. A requestor window it never selected them on,
+/// such as GTK's InputOnly selection window, would stall the transfer after the first chunk.
+fn watch_property_deletes(conn: &RustConnection, requestor: X11Window) -> Result<(), ReplyOrIdError> {
+    let mask = conn.get_window_attributes(requestor)?.reply()?.your_event_mask;
+    if !mask.contains(EventMask::PROPERTY_CHANGE) {
+        conn.change_window_attributes(
+            requestor,
+            &ChangeWindowAttributesAux::new().event_mask(mask | EventMask::PROPERTY_CHANGE),
+        )?;
+    }
+    Ok(())
 }
 
 pub enum IncomingAction {
