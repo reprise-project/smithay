@@ -874,6 +874,20 @@ impl GlesRenderer {
     }
 }
 
+/// The texture each renderer uploads a surface's shm buffers into, kept in the surface's data map.
+// why not store a `GlesTexture`? because the user might do so.
+// this is guaranteed a non-public internal type, so we are good.
+#[cfg(feature = "wayland_frontend")]
+type ShmTextures = HashMap<ContextId<GlesTexture>, Arc<GlesTextureInternal>>;
+
+/// Lets go of the textures kept for the shm buffers of a surface that shows none any more.
+#[cfg(feature = "wayland_frontend")]
+pub(crate) fn clear_surface_textures(states: &crate::wayland::compositor::SurfaceData) {
+    if let Some(textures) = states.data_map.get::<Arc<Mutex<ShmTextures>>>() {
+        textures.lock().unwrap().clear();
+    }
+}
+
 #[cfg(feature = "wayland_frontend")]
 impl ImportMemWl for GlesRenderer {
     #[instrument(level = "trace", parent = &self.span, skip(self))]
@@ -886,14 +900,10 @@ impl ImportMemWl for GlesRenderer {
     ) -> Result<GlesTexture, GlesError> {
         use crate::wayland::shm::with_buffer_contents;
 
-        // why not store a `GlesTexture`? because the user might do so.
-        // this is guaranteed a non-public internal type, so we are good.
-        type CacheMap = HashMap<ContextId<GlesTexture>, Arc<GlesTextureInternal>>;
-
         let mut surface_lock = surface.as_ref().map(|surface_data| {
             surface_data
                 .data_map
-                .get_or_insert_threadsafe(|| Arc::new(Mutex::new(CacheMap::new())))
+                .get_or_insert_threadsafe(|| Arc::new(Mutex::new(ShmTextures::new())))
                 .lock()
                 .unwrap()
         });
