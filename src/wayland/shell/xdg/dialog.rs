@@ -86,7 +86,8 @@ use wayland_protocols::xdg::dialog::v1::server::{
     xdg_wm_dialog_v1::{self, XdgWmDialogV1},
 };
 use wayland_server::{
-    Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, backend::GlobalId,
+    Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource,
+    backend::{ClientId, GlobalId},
     protocol::wl_surface::WlSurface,
 };
 
@@ -225,13 +226,15 @@ impl<D: XdgDialogHandler> Dispatch2<XdgDialogV1, D> for ToplevelSurface {
                 if set_dialog_hint(self.wl_surface(), ToplevelDialogHint::Unknown) {
                     state.dialog_hint_changed(self.clone(), ToplevelDialogHint::Unknown);
                 }
-
-                if let Some(data) = self.xdg_toplevel().data::<XdgShellSurfaceUserData>() {
-                    data.dialog.lock().unwrap().take();
-                }
             }
 
             _ => unreachable!(),
+        }
+    }
+
+    fn destroyed(&self, _: &mut D, _: ClientId, _: &XdgDialogV1) {
+        if let Some(data) = self.xdg_toplevel().data::<XdgShellSurfaceUserData>() {
+            data.dialog.lock().unwrap().take();
         }
     }
 }
