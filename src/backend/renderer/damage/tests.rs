@@ -540,6 +540,20 @@ fn one_of_two_instances_going_damages_its_place_alone() {
 }
 
 #[test]
+fn changes_under_an_opaque_element_are_no_damage() {
+    let cover = Source::opaque((40, 40)).at(10, 10);
+    let mut video = Source::opaque((60, 30));
+    let last = [cover.clone(), video.at(0, 20)];
+    video.draw(rect(20, 0, 10, 10), 2);
+    assert_eq!(damage(&last, &[cover.clone(), video.at(0, 20)]), []);
+    video.draw(rect(0, 0, 60, 30), 3);
+    let beside = [rect(0, 20, 10, 30), rect(50, 20, 10, 30)];
+    assert_eq!(damage(&last, &[cover.clone(), video.at(0, 20)]), beside);
+    let moved = [rect(0, 20, 10, 30), rect(0, 50, 60, 1), rect(50, 20, 10, 30)];
+    assert_eq!(damage(&last, &[cover, video.at(0, 21)]), moved);
+}
+
+#[test]
 fn an_opaque_region_given_up_damages_what_it_hid() {
     let mut cover = Source::opaque((40, 40));
     let last = [

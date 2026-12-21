@@ -573,10 +573,14 @@ impl OutputDamageTracker {
 
         self.stack.settle();
 
+        // A framebuffer effect reads what is drawn below it, hidden by an opaque region or not.
+        let subtract_opaque = !render_elements.iter().any(|e| e.is_framebuffer_effect());
+
         // we have to take the element damage to be able to move it around
         let mut element_damage = std::mem::take(&mut self.element_damage);
 
-        // Damage the old place of every element that is gone, changed or restacked.
+        // Damage the old place of every element that is gone, changed or restacked, except where an
+        // element that stayed above it is opaque.
         let instances = self
             .last_state
             .elements
@@ -587,10 +591,21 @@ impl OutputDamageTracker {
                 .filter(|(z_index, _)| !self.stack.stayed(*z_index))
                 .filter_map(|(z_index, i)| Some((*z_index, i.last_geometry.intersection(output_geo)?))),
         );
-        self.damage
-            .extend(self.lost.iter().map(|(_, geometry)| *geometry));
+        for &(last_z_index, geometry) in &self.lost {
+            element_damage.clear();
+            element_damage.push(geometry);
+            if subtract_opaque && let Some(z_index) = self.stack.lowest_above(last_z_index) {
+                let above = self.opaque_regions_index[z_index].end;
+                element_damage = Rectangle::subtract_rects_many_in_place(
+                    element_damage,
+                    self.opaque_regions[..above].iter().copied(),
+                );
+            }
+            self.damage.extend_from_slice(&element_damage);
+        }
 
-        // Damage every new, changed or restacked element whole and the others where they say.
+        // Damage every new, changed or restacked element whole and the others where they say, except
+        // where an element above is opaque.
         for (z_index, element) in render_elements.iter().enumerate() {
             self.element_damage_index.push(self.damage.len());
             let element_geometry = element.geometry(output_scale);
@@ -609,6 +624,13 @@ impl OutputDamageTracker {
                 );
             } else {
                 element_damage.extend(element_geometry.intersection(output_geo));
+            }
+            if subtract_opaque {
+                let above = self.opaque_regions_index[z_index].start;
+                element_damage = Rectangle::subtract_rects_many_in_place(
+                    element_damage,
+                    self.opaque_regions[..above].iter().copied(),
+                );
             }
             self.damage.extend_from_slice(&element_damage);
         }
