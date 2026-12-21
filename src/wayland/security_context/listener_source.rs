@@ -20,7 +20,8 @@ const ACCEPT_BATCH: usize = 8;
 
 /// Security context listener event source.
 ///
-/// This implements [`EventSource`] and may be inserted into an event loop.
+/// This implements [`EventSource`] and may be inserted into an event loop. An accept error
+/// other than `WouldBlock` is returned from `process_events`.
 #[derive(Debug)]
 pub struct SecurityContextListenerSource {
     listen_fd: Generic<UnixListener>,
@@ -66,10 +67,9 @@ impl EventSource for SecurityContextListenerSource {
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                         break;
                     }
-                    Err(err) => {
-                        tracing::warn!(?err, "Failed to accept a new security context client");
-                        break;
-                    }
+                    // The listen fd is level-triggered, so swallowing the error would wake the
+                    // loop again at once; the caller decides whether to pause or remove the source.
+                    Err(err) => return Err(err),
                 }
             }
             Ok(PostAction::Continue)
