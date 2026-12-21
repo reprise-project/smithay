@@ -86,4 +86,11 @@ impl StackOrder {
     pub(super) fn stayed(&self, last_z_index: usize) -> bool {
         self.stayed[last_z_index]
     }
+
+    /// The z-index now of the lowest element that stayed and was above `last_z_index`.
+    pub(super) fn lowest_above(&self, last_z_index: usize) -> Option<usize> {
+        self.last_z_index
+            .iter()
+            .rposition(|z| z.is_some_and(|z| z < last_z_index))
+    }
 }
