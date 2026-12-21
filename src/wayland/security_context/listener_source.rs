@@ -5,7 +5,10 @@
 use calloop::{
     EventSource, Interest, Mode, Poll, PostAction, Readiness, Token, TokenFactory, generic::Generic,
 };
-use rustix::fs::{FileType, fstat};
+use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
+    fs::{FileType, fstat},
+};
 use std::{
     io,
     os::unix::{
@@ -21,7 +24,8 @@ const ACCEPT_BATCH: usize = 8;
 /// Security context listener event source.
 ///
 /// This implements [`EventSource`] and may be inserted into an event loop. An accept error
-/// other than `WouldBlock` is returned from `process_events`.
+/// other than `WouldBlock` is returned from `process_events`, or removes the source when `close_fd`
+/// hung up.
 #[derive(Debug)]
 pub struct SecurityContextListenerSource {
     listen_fd: Generic<UnixListener>,
@@ -48,6 +52,19 @@ impl SecurityContextListenerSource {
     }
 }
 
+/// Whether the close event of `close_fd` is due.
+fn hung_up(close_fd: &OwnedFd) -> bool {
+    let mut fds = [PollFd::new(close_fd, PollFlags::IN)];
+    poll(
+        &mut fds,
+        Some(&Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        }),
+    )
+    .is_ok_and(|ready| ready > 0)
+}
+
 impl EventSource for SecurityContextListenerSource {
     type Event = UnixStream;
     type Metadata = ();
@@ -60,13 +77,17 @@ impl EventSource for SecurityContextListenerSource {
         token: Token,
         mut callback: F,
     ) -> io::Result<PostAction> {
-        self.listen_fd.process_events(readiness, token, |_, socket| {
+        let close_fd = &self.close_fd;
+        let accepted = self.listen_fd.process_events(readiness, token, |_, socket| {
             for _ in 0..ACCEPT_BATCH {
                 match socket.accept() {
                     Ok((stream, _)) => callback(stream, &mut ()),
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                         break;
                     }
+                    // A caller that disables the source on an error loses the close event of the same
+                    // wake, and would again each time it enables the source.
+                    Err(_) if hung_up(close_fd.get_ref()) => return Ok(PostAction::Remove),
                     // The listen fd is level-triggered, so swallowing the error would wake the
                     // loop again at once; the caller decides whether to pause or remove the source.
                     Err(err) => return Err(err),
@@ -74,6 +95,9 @@ impl EventSource for SecurityContextListenerSource {
             }
             Ok(PostAction::Continue)
         })?;
+        if let PostAction::Remove = accepted {
+            return Ok(accepted);
+        }
 
         self.close_fd
             .process_events(readiness, token, |_, _fd| Ok(PostAction::Remove))
@@ -158,5 +182,26 @@ mod tests {
             ACCEPT_BATCH,
             "a removed source accepts no more clients"
         );
+    }
+
+    #[test]
+    fn hang_up_with_a_failing_accept_removes_the_source() {
+        // Its clients' addresses are not Unix ones, which fails each accept.
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let (close_write, close_read) = rustix::pipe::pipe().unwrap();
+        let mut event_loop = EventLoop::<()>::try_new().unwrap();
+        let source =
+            SecurityContextListenerSource::new(UnixListener::from(OwnedFd::from(tcp)), close_read).unwrap();
+        insert(&event_loop, source);
+        let _client = std::net::TcpStream::connect(addr).unwrap();
+        event_loop
+            .dispatch(Duration::ZERO, &mut ())
+            .expect_err("an accept error is the caller's while the sandbox lives");
+
+        let _client = std::net::TcpStream::connect(addr).unwrap();
+        drop(close_write);
+        event_loop.dispatch(Duration::ZERO, &mut ()).unwrap();
+        std::net::TcpStream::connect(addr).expect_err("the removed source closed its socket");
     }
 }
