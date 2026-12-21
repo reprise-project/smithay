@@ -1,6 +1,6 @@
 mod implicit;
 
-use std::fmt::Write;
+use std::{ffi::CStr, fmt::Write};
 
 pub use implicit::*;
 
@@ -114,110 +114,82 @@ pub unsafe fn link_program(
     Ok(program)
 }
 
+/// Links the `now` variants of a texture shader; the others link on their first draw
+/// ([`GlesTexProgram::linked`]).
 pub(super) unsafe fn texture_program(
     gl: &ffi::Gles2,
     src: &str,
     additional_uniforms: &[UniformName<'_>],
+    now: &[TexVariant],
     destruction_callback_sender: Sender<CleanupResource>,
 ) -> Result<GlesTexProgram, GlesError> {
-    let create_variant = |defines: &[&str]| -> Result<GlesTexProgramVariant, GlesError> {
-        let shader = src.replace(
-            "//_DEFINES_",
-            &defines.iter().fold(String::new(), |mut shader, define| {
-                let _ = writeln!(&mut shader, "#define {define}");
-                shader
-            }),
-        );
-        let debug_shader = src.replace(
-            "//_DEFINES_",
-            &defines
-                .iter()
-                .chain(&[shaders::DEBUG_FLAGS])
-                .fold(String::new(), |mut shader, define| {
-                    let _ = writeln!(shader, "#define {define}");
-                    shader
-                }),
-        );
-
-        let program = unsafe { link_program(gl, shaders::VERTEX_SHADER, &shader)? };
-        let debug_program = unsafe { link_program(gl, shaders::VERTEX_SHADER, debug_shader.as_ref())? };
-
-        let vert = c"vert";
-        let vert_position = c"vert_position";
-        let tex = c"tex";
-        let matrix = c"matrix";
-        let tex_matrix = c"tex_matrix";
-        let alpha = c"alpha";
-        let tint = c"tint";
-
-        Ok(GlesTexProgramVariant {
-            normal: GlesTexProgramInternal {
-                program,
-                uniform_tex: gl.GetUniformLocation(program, tex.as_ptr() as *const ffi::types::GLchar),
-                uniform_matrix: gl.GetUniformLocation(program, matrix.as_ptr() as *const ffi::types::GLchar),
-                uniform_tex_matrix: gl
-                    .GetUniformLocation(program, tex_matrix.as_ptr() as *const ffi::types::GLchar),
-                uniform_alpha: gl.GetUniformLocation(program, alpha.as_ptr() as *const ffi::types::GLchar),
-                attrib_vert: gl.GetAttribLocation(program, vert.as_ptr() as *const ffi::types::GLchar),
-                attrib_vert_position: gl
-                    .GetAttribLocation(program, vert_position.as_ptr() as *const ffi::types::GLchar),
-                additional_uniforms: additional_uniforms
-                    .iter()
-                    .map(|uniform| {
-                        let name = CString::new(uniform.name.as_bytes()).expect("Interior null in name");
-                        let location =
-                            gl.GetUniformLocation(program, name.as_ptr() as *const ffi::types::GLchar);
-                        (
-                            uniform.name.clone().into_owned(),
-                            UniformDesc {
-                                location,
-                                type_: uniform.type_,
-                            },
-                        )
-                    })
-                    .collect(),
-            },
-            debug: GlesTexProgramInternal {
-                program: debug_program,
-                uniform_tex: gl.GetUniformLocation(debug_program, tex.as_ptr() as *const ffi::types::GLchar),
-                uniform_matrix: gl
-                    .GetUniformLocation(debug_program, matrix.as_ptr() as *const ffi::types::GLchar),
-                uniform_tex_matrix: gl
-                    .GetUniformLocation(debug_program, tex_matrix.as_ptr() as *const ffi::types::GLchar),
-                uniform_alpha: gl
-                    .GetUniformLocation(debug_program, alpha.as_ptr() as *const ffi::types::GLchar),
-                attrib_vert: gl.GetAttribLocation(debug_program, vert.as_ptr() as *const ffi::types::GLchar),
-                attrib_vert_position: gl
-                    .GetAttribLocation(debug_program, vert_position.as_ptr() as *const ffi::types::GLchar),
-                additional_uniforms: additional_uniforms
-                    .iter()
-                    .map(|uniform| {
-                        let name = CString::new(uniform.name.as_bytes()).expect("Interior null in name");
-                        let location =
-                            gl.GetUniformLocation(debug_program, name.as_ptr() as *const ffi::types::GLchar);
-                        (
-                            uniform.name.clone().into_owned(),
-                            UniformDesc {
-                                location,
-                                type_: uniform.type_,
-                            },
-                        )
-                    })
-                    .collect(),
-            },
-            // debug flags
-            uniform_tint: gl.GetUniformLocation(debug_program, tint.as_ptr() as *const ffi::types::GLchar),
-        })
-    };
-
-    Ok(GlesTexProgram(Arc::new(GlesTexProgramInner {
-        variants: [
-            create_variant(&[])?,
-            create_variant(&[shaders::NO_ALPHA])?,
-            create_variant(&[shaders::EXTERNAL])?,
-        ],
+    let program = GlesTexProgramInner {
+        src: src.to_owned(),
+        additional_uniforms: additional_uniforms
+            .iter()
+            .map(|uniform| UniformName::new(uniform.name.clone().into_owned(), uniform.type_))
+            .collect(),
+        variants: Default::default(),
         destruction_callback_sender,
-    })))
+    };
+    for &variant in now {
+        let linked = link_texture_variant(gl, &program, variant, false)?;
+        let _ = program.variants[variant as usize][0].set(Some(linked));
+    }
+    Ok(GlesTexProgram(Arc::new(program)))
+}
+
+/// Links one variant of a texture shader.
+///
+/// # Safety
+///
+/// The GL context of `gl` must be current.
+pub(super) unsafe fn link_texture_variant(
+    gl: &ffi::Gles2,
+    shader: &GlesTexProgramInner,
+    variant: TexVariant,
+    debug: bool,
+) -> Result<GlesTexProgramInternal, GlesError> {
+    let defines = variant
+        .define()
+        .into_iter()
+        .chain(debug.then_some(shaders::DEBUG_FLAGS))
+        .fold(String::new(), |mut defines, define| {
+            let _ = writeln!(defines, "#define {define}");
+            defines
+        });
+    let program = link_program(
+        gl,
+        shaders::VERTEX_SHADER,
+        &shader.src.replace("//_DEFINES_", &defines),
+    )?;
+    let uniform = |name: &CStr| gl.GetUniformLocation(program, name.as_ptr() as *const ffi::types::GLchar);
+    let attrib = |name: &CStr| gl.GetAttribLocation(program, name.as_ptr() as *const ffi::types::GLchar);
+
+    Ok(GlesTexProgramInternal {
+        program,
+        uniform_tex: uniform(c"tex"),
+        uniform_matrix: uniform(c"matrix"),
+        uniform_tex_matrix: uniform(c"tex_matrix"),
+        uniform_alpha: uniform(c"alpha"),
+        uniform_tint: uniform(c"tint"),
+        attrib_vert: attrib(c"vert"),
+        attrib_vert_position: attrib(c"vert_position"),
+        additional_uniforms: shader
+            .additional_uniforms
+            .iter()
+            .map(|desc| {
+                let name = CString::new(desc.name.as_bytes()).expect("Interior null in name");
+                (
+                    desc.name.clone().into_owned(),
+                    UniformDesc {
+                        location: uniform(&name),
+                        type_: desc.type_,
+                    },
+                )
+            })
+            .collect(),
+    })
 }
 
 pub(super) unsafe fn solid_program(gl: &ffi::Gles2) -> Result<GlesSolidProgram, GlesError> {
