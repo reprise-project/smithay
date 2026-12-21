@@ -693,7 +693,13 @@ impl GlesRenderer {
 
         let gles_cleanup = context.user_data().get_or_insert_threadsafe(GlesCleanup::default);
 
-        let tex_program = texture_program(&gl, shaders::FRAGMENT_SHADER, &[], gles_cleanup.sender.clone())?;
+        let tex_program = texture_program(
+            &gl,
+            shaders::FRAGMENT_SHADER,
+            &[],
+            &[TexVariant::Plain, TexVariant::NoAlpha],
+            gles_cleanup.sender.clone(),
+        )?;
         let solid_program = solid_program(&gl)?;
 
         // Initialize vertices based on drawing methodology.
@@ -2163,6 +2169,10 @@ impl GlesRenderer {
     ///
     /// The shader must contain a line only containing `//_DEFINES`. It will be replaced by the renderer with corresponding `#define` directives.
     ///
+    /// Only the shader without any of the defines is compiled here. Each other variant is compiled by the
+    /// first draw that needs it, which returns [`GlesError::ProgramLinkError`] if that fails. Use
+    /// [`GlesRenderer::link_texture_shader_variants`] to compile them ahead of that.
+    ///
     /// ## Panics
     ///
     /// Panics if any of the names of the passed additional uniforms contains a `\0`/NUL-byte.
@@ -2180,9 +2190,24 @@ impl GlesRenderer {
                 &self.gl,
                 shader.as_ref(),
                 additional_uniforms,
+                &[TexVariant::Plain],
                 self.gles_cleanup().sender.clone(),
             )
         }
+    }
+
+    /// Compile every variant of a custom texture shader that no draw needed so far.
+    pub fn link_texture_shader_variants(&mut self, program: &GlesTexProgram) -> Result<(), GlesError> {
+        unsafe {
+            self.egl.make_current()?;
+        }
+
+        for variant in [TexVariant::Plain, TexVariant::NoAlpha, TexVariant::External] {
+            for debug in [false, true] {
+                unsafe { program.linked(&self.gl, variant, debug)? };
+            }
+        }
+        Ok(())
     }
 }
 
@@ -2994,18 +3019,12 @@ impl GlesFrame<'_, '_> {
             .map(|p| (p, additional_uniforms))
             .or_else(|| self.tex_program_override.as_ref().map(|(p, a)| (p, &**a)))
             .unwrap_or((&self.renderer.tex_program, &[]));
-        let program_variant = tex_program.variant_for_format(
-            if !tex.0.is_external { tex.0.format } else { None },
-            tex.0.has_alpha,
-        );
-        let program = if self.renderer.debug_flags.is_empty() {
-            &program_variant.normal
-        } else {
-            &program_variant.debug
-        };
 
         // render
         let gl = &self.renderer.gl;
+        let debug = !self.renderer.debug_flags.is_empty();
+        // SAFETY: a frame draws with its renderer's context current
+        let program = unsafe { tex_program.linked(gl, TexVariant::for_texture(&tex.0), debug)? };
         let sync_lock = tex.0.sync.read().unwrap();
         unsafe {
             sync_lock.wait_for_upload(gl);
@@ -3043,13 +3062,13 @@ impl GlesFrame<'_, '_> {
             );
             gl.Uniform1f(program.uniform_alpha, alpha);
 
-            if !self.renderer.debug_flags.is_empty() {
+            if debug {
                 let tint = if self.renderer.debug_flags.contains(DebugFlags::TINT) {
                     1.0f32
                 } else {
                     0.0f32
                 };
-                gl.Uniform1f(program_variant.uniform_tint, tint);
+                gl.Uniform1f(program.uniform_tint, tint);
             }
 
             for uniform in additional_uniforms {
@@ -3787,5 +3806,118 @@ mod finish_unsynced_tests {
         }
 
         assert!(all_green(&pixels(&mut renderer, &outer)));
+    }
+}
+
+#[cfg(test)]
+mod tex_program_tests {
+    use super::context_activation_tests::test_renderer;
+    use super::*;
+    use crate::backend::renderer::{Bind, ExportMem, Offscreen};
+
+    const W: i32 = 4;
+    const HALF_RED: [u8; 4] = [0, 0, 128, 128];
+
+    fn draw(renderer: &mut GlesRenderer, program: Option<&GlesTexProgram>, opaque: bool) -> [u8; 4] {
+        let format = if opaque {
+            Fourcc::Xrgb8888
+        } else {
+            Fourcc::Argb8888
+        };
+        let texture = renderer
+            .import_memory(&HALF_RED.repeat((W * W) as usize), format, (W, W).into(), false)
+            .unwrap();
+        let mut out: GlesTexture = renderer
+            .create_buffer(Fourcc::Abgr8888, Size::from((W, W)))
+            .unwrap();
+        let full = Rectangle::from_size((W, W).into());
+        let mut target = renderer.bind(&mut out).unwrap();
+        let mut frame = renderer
+            .render(&mut target, (W, W).into(), Transform::Normal)
+            .unwrap();
+        frame.clear(Color32F::TRANSPARENT, &[full]).unwrap();
+        frame
+            .render_texture_from_to(
+                &texture,
+                Rectangle::from_size((W as f64, W as f64).into()),
+                full,
+                &[full],
+                &[],
+                Transform::Normal,
+                1.0,
+                program,
+                &[],
+            )
+            .unwrap();
+        frame.finish_unsynced().unwrap();
+        drop(target);
+        let mapping = renderer
+            .copy_texture(&out, Rectangle::from_size((W, W).into()), Fourcc::Abgr8888)
+            .unwrap();
+        renderer.map_texture(&mapping).unwrap()[..4].try_into().unwrap()
+    }
+
+    #[test]
+    fn a_texture_shader_links_a_variant_when_a_draw_needs_it() {
+        let mut renderer = test_renderer();
+        let program = renderer
+            .compile_custom_texture_shader(shaders::FRAGMENT_SHADER, &[])
+            .unwrap();
+        assert_eq!(program.linked_count(), 1, "the plain variant");
+
+        assert_eq!(draw(&mut renderer, Some(&program), false), [128, 0, 0, 128]);
+        assert_eq!(program.linked_count(), 1);
+
+        assert_eq!(draw(&mut renderer, Some(&program), true), [128, 0, 0, 255]);
+        assert_eq!(program.linked_count(), 2, "and the one without alpha");
+        draw(&mut renderer, Some(&program), true);
+        assert_eq!(program.linked_count(), 2, "kept for the next draw");
+
+        renderer.set_debug_flags(DebugFlags::TINT);
+        let tinted = draw(&mut renderer, Some(&program), false);
+        assert_eq!(program.linked_count(), 3, "and one with debug flags");
+        assert_eq!(tinted, [102, 51, 0, 153], "drawn with the tint");
+
+        renderer.link_texture_shader_variants(&program).unwrap();
+        assert_eq!(program.linked_count(), 6);
+    }
+
+    #[test]
+    fn the_renderers_own_shader_starts_with_the_variants_every_session_draws() {
+        let mut renderer = test_renderer();
+        draw(&mut renderer, None, false);
+        draw(&mut renderer, None, true);
+        assert_eq!(renderer.tex_program.linked_count(), 2);
+    }
+
+    #[test]
+    fn a_dropped_texture_shader_deletes_its_linked_programs() {
+        let mut renderer = test_renderer();
+        let program = renderer
+            .compile_custom_texture_shader(shaders::FRAGMENT_SHADER, &[])
+            .unwrap();
+        let ids = [TexVariant::Plain, TexVariant::NoAlpha]
+            .map(|v| unsafe { program.linked(&renderer.gl, v, false).unwrap().program });
+        drop(program);
+        renderer.cleanup_texture_cache().unwrap();
+        unsafe { renderer.egl_context().make_current().unwrap() };
+        for id in ids {
+            assert_eq!(unsafe { renderer.gl.IsProgram(id) }, ffi::FALSE);
+        }
+    }
+
+    #[test]
+    fn a_variant_that_fails_to_compile_fails_its_draws_and_not_the_others() {
+        let mut renderer = test_renderer();
+        let src =
+            shaders::FRAGMENT_SHADER.replace("void main", "#ifdef NO_ALPHA\n#error no\n#endif\nvoid main");
+        let program = renderer.compile_custom_texture_shader(src, &[]).unwrap();
+        assert_eq!(draw(&mut renderer, Some(&program), false), [128, 0, 0, 128]);
+        for _ in 0..2 {
+            assert!(matches!(
+                renderer.link_texture_shader_variants(&program),
+                Err(GlesError::ProgramLinkError)
+            ));
+        }
     }
 }

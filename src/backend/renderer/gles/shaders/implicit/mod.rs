@@ -1,5 +1,6 @@
 /// OpenGL Shaders
 use crate::backend::renderer::gles::*;
+use std::sync::OnceLock;
 
 pub(in super::super) const VERTEX_SHADER: &str = include_str!("./texture.vert");
 pub(in super::super) const FRAGMENT_SHADER: &str = include_str!("./texture.frag");
@@ -14,18 +15,44 @@ pub(in super::super) struct GlesTexProgramInternal {
     pub(in super::super) uniform_tex_matrix: ffi::types::GLint,
     pub(in super::super) uniform_matrix: ffi::types::GLint,
     pub(in super::super) uniform_alpha: ffi::types::GLint,
+    /// `-1`, which GL ignores, in a program without debug flags
+    pub(in super::super) uniform_tint: ffi::types::GLint,
     pub(in super::super) attrib_vert: ffi::types::GLint,
     pub(in super::super) attrib_vert_position: ffi::types::GLint,
     pub(in super::super) additional_uniforms: HashMap<String, UniformDesc>,
 }
 
-#[derive(Debug)]
-pub(in super::super) struct GlesTexProgramVariant {
-    pub(in super::super) normal: GlesTexProgramInternal,
-    pub(in super::super) debug: GlesTexProgramInternal,
+/// Which textures a program of a texture shader samples
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in super::super) enum TexVariant {
+    Plain,
+    NoAlpha,
+    External,
+}
 
-    // debug flags
-    pub(in super::super) uniform_tint: ffi::types::GLint,
+impl TexVariant {
+    pub(in super::super) fn for_texture(texture: &GlesTextureInternal) -> TexVariant {
+        match texture.format {
+            _ if texture.is_external => TexVariant::External,
+            None => TexVariant::External,
+            Some(ffi::BGRA_EXT | ffi::RGBA | ffi::RGBA8 | ffi::RGB10_A2 | ffi::RGBA16F) => {
+                if texture.has_alpha {
+                    TexVariant::Plain
+                } else {
+                    TexVariant::NoAlpha
+                }
+            }
+            _ => panic!("Unknown texture type"),
+        }
+    }
+
+    pub(super) fn define(self) -> Option<&'static str> {
+        match self {
+            TexVariant::Plain => None,
+            TexVariant::NoAlpha => Some(shaders::NO_ALPHA),
+            TexVariant::External => Some(shaders::EXTERNAL),
+        }
+    }
 }
 
 /// Gles texture shader
@@ -37,40 +64,59 @@ pub struct GlesTexProgram(pub(in super::super) Arc<GlesTexProgramInner>);
 
 #[derive(Debug)]
 pub(in super::super) struct GlesTexProgramInner {
-    pub(in super::super) variants: [GlesTexProgramVariant; 3],
+    pub(super) src: String,
+    pub(super) additional_uniforms: Vec<UniformName<'static>>,
+    /// By [`TexVariant`], without and with debug flags. Empty until first drawn with, `None` after a
+    /// failed link.
+    pub(super) variants: [[OnceLock<Option<GlesTexProgramInternal>>; 2]; 3],
     pub(super) destruction_callback_sender: Sender<CleanupResource>,
 }
 
 impl GlesTexProgram {
-    pub(in super::super) fn variant_for_format(
+    /// The program for `variant`, linked by the first call that asks for it.
+    ///
+    /// # Safety
+    ///
+    /// The GL context of `gl` must be current.
+    pub(in super::super) unsafe fn linked(
         &self,
-        format: Option<ffi::types::GLenum>,
-        has_alpha: bool,
-    ) -> &GlesTexProgramVariant {
-        match format {
-            Some(ffi::BGRA_EXT) | Some(ffi::RGBA) | Some(ffi::RGBA8) | Some(ffi::RGB10_A2)
-            | Some(ffi::RGBA16F) => {
-                if has_alpha {
-                    &self.0.variants[0]
-                } else {
-                    &self.0.variants[1]
-                }
-            }
-            None => &self.0.variants[2],
-            _ => panic!("Unknown texture type"),
-        }
+        gl: &ffi::Gles2,
+        variant: TexVariant,
+        debug_flags: bool,
+    ) -> Result<&GlesTexProgramInternal, GlesError> {
+        self.0.variants[variant as usize][debug_flags as usize]
+            .get_or_init(|| {
+                let program = unsafe { shaders::link_texture_variant(gl, &self.0, variant, debug_flags) };
+                // Variants link one at a time and seldom, so the compiler's tables need not stay.
+                unsafe { gl.ReleaseShaderCompiler() };
+                program
+                    .inspect_err(|err| {
+                        error!("Texture shader variant {variant:?} (debug flags: {debug_flags}): {err}")
+                    })
+                    .ok()
+            })
+            .as_ref()
+            .ok_or(GlesError::ProgramLinkError)
+    }
+
+    /// How many of the variants are linked.
+    #[cfg(test)]
+    pub(in super::super) fn linked_count(&self) -> usize {
+        self.0
+            .variants
+            .iter()
+            .flatten()
+            .filter(|v| v.get().is_some())
+            .count()
     }
 }
 
 impl Drop for GlesTexProgramInner {
     fn drop(&mut self) {
-        for variant in &self.variants {
+        for variant in self.variants.iter().flatten().filter_map(|v| v.get()?.as_ref()) {
             let _ = self
                 .destruction_callback_sender
-                .send(CleanupResource::Program(variant.normal.program));
-            let _ = self
-                .destruction_callback_sender
-                .send(CleanupResource::Program(variant.debug.program));
+                .send(CleanupResource::Program(variant.program));
         }
     }
 }
