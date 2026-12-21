@@ -181,6 +181,8 @@ impl RendererSurfaceState {
             }
             Some(BufferAssignment::Removed) => {
                 self.reset();
+                #[cfg(feature = "renderer_gl")]
+                crate::backend::renderer::gles::clear_surface_textures(states);
                 return;
             }
             None => {}
@@ -417,6 +419,8 @@ pub fn on_commit_buffer_handler<D: 'static>(surface: &WlSurface) {
                     {
                         state.reset();
                     }
+                    #[cfg(feature = "renderer_gl")]
+                    crate::backend::renderer::gles::clear_surface_textures(data);
                     #[cfg(feature = "renderer_multi")]
                     crate::backend::renderer::multigpu::clear_surface_textures(data);
                 });
@@ -696,4 +700,146 @@ where
     }
 
     Ok(Some(render_damage))
+}
+
+#[cfg(all(test, feature = "renderer_gl"))]
+mod tests {
+    use std::os::unix::net::UnixStream;
+
+    use wayland_server::{
+        Client, Display,
+        backend::{ClientData, ClientId, DisconnectReason},
+    };
+
+    use super::*;
+    use crate::{
+        backend::renderer::{
+            Renderer,
+            gles::{GlesRenderer, GlesTexture, context_activation_tests::test_renderer, ffi},
+        },
+        wayland::{
+            buffer::BufferHandler,
+            compositor::{CompositorClientState, CompositorHandler, CompositorState, SurfaceUserData},
+            shm::test_buffer,
+        },
+    };
+
+    #[derive(Default)]
+    struct TestClientData {
+        compositor: CompositorClientState,
+    }
+
+    impl ClientData for TestClientData {
+        fn disconnected(&self, _: ClientId, _: DisconnectReason) {}
+    }
+
+    struct TestState {
+        compositor: CompositorState,
+    }
+
+    impl CompositorHandler for TestState {
+        fn compositor_state(&mut self) -> &mut CompositorState {
+            &mut self.compositor
+        }
+        fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
+            &client.get_data::<TestClientData>().unwrap().compositor
+        }
+        fn commit(&mut self, _: &WlSurface) {}
+    }
+
+    impl BufferHandler for TestState {
+        fn buffer_destroyed(&mut self, _: &WlBuffer) {}
+    }
+
+    crate::delegate_dispatch2!(TestState);
+
+    struct Fixture {
+        _display: Display<TestState>,
+        state: TestState,
+        surface: WlSurface,
+        buffer: WlBuffer,
+        renderer: GlesRenderer,
+        _peer: UnixStream,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let display = Display::<TestState>::new().unwrap();
+            let mut dh = display.handle();
+            let (server, peer) = UnixStream::pair().unwrap();
+            let client = dh
+                .insert_client(server, Arc::new(TestClientData::default()))
+                .unwrap();
+            let state = TestState {
+                compositor: CompositorState::new::<TestState>(&dh),
+            };
+            Fixture {
+                surface: SurfaceUserData::test_surface::<TestState>(&client, &dh),
+                buffer: test_buffer::<TestState>(&client, &dh, 4, 4),
+                _display: display,
+                state,
+                renderer: test_renderer(),
+                _peer: peer,
+            }
+        }
+
+        fn commit(&mut self, buffer: BufferAssignment) {
+            compositor::with_states(&self.surface, |states| {
+                let mut attributes = states.cached_state.get::<SurfaceAttributes>();
+                let attributes = attributes.current();
+                attributes.buffer = Some(buffer);
+                attributes
+                    .damage
+                    .push(Damage::Buffer(Rectangle::from_size((4, 4).into())));
+            });
+            on_commit_buffer_handler::<TestState>(&self.surface);
+        }
+
+        /// Commits and uploads the buffer; the GL name of its texture.
+        fn show(&mut self) -> u32 {
+            self.commit(BufferAssignment::NewBuffer(self.buffer.clone()));
+            let id = self.renderer.context_id();
+            compositor::with_states(&self.surface, |states| {
+                import_surface(&mut self.renderer, states).unwrap()
+            });
+            with_renderer_surface_state(&self.surface, |state| {
+                state.texture::<GlesTexture>(id).unwrap().tex_id()
+            })
+            .unwrap()
+        }
+
+        fn lives(&mut self, texture: u32) -> bool {
+            self.renderer.cleanup_texture_cache().unwrap();
+            self.renderer
+                .with_context(|gl| unsafe { gl.IsTexture(texture) })
+                .unwrap()
+                == ffi::TRUE
+        }
+    }
+
+    #[test]
+    fn a_removed_buffer_takes_the_texture_of_a_live_surface_with_it() {
+        let mut f = Fixture::new();
+        let texture = f.show();
+        assert_eq!(
+            f.show(),
+            texture,
+            "the next buffer of the size goes into the same"
+        );
+        assert!(f.lives(texture));
+
+        f.commit(BufferAssignment::Removed);
+        assert!(!f.lives(texture));
+
+        let again = f.show();
+        assert!(f.lives(again), "a surface shown again uploads anew");
+    }
+
+    #[test]
+    fn a_destroyed_surface_someone_still_holds_keeps_no_texture() {
+        let mut f = Fixture::new();
+        let texture = f.show();
+        compositor::destroy_for_test(&mut f.state, &f.surface);
+        assert!(!f.lives(texture));
+    }
 }

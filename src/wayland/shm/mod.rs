@@ -518,3 +518,31 @@ impl ShmBufferUserData {
         }
     }
 }
+
+/// An `Argb8888` buffer of zeroes in a pool of its own.
+#[cfg(all(test, feature = "renderer_gl"))]
+pub(crate) fn test_buffer<D>(
+    client: &wayland_server::Client,
+    dh: &DisplayHandle,
+    width: i32,
+    height: i32,
+) -> wl_buffer::WlBuffer
+where
+    D: Dispatch<wl_buffer::WlBuffer, ShmBufferUserData> + 'static,
+{
+    let size = (width * height * 4) as usize;
+    let fd = rustix::fs::memfd_create("smithay-test", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
+    rustix::fs::ftruncate(&fd, size as u64).unwrap();
+    let data = ShmBufferUserData {
+        pool: Arc::new(Pool::new(fd, size.try_into().unwrap()).unwrap()),
+        data: BufferData {
+            offset: 0,
+            width,
+            height,
+            stride: width * 4,
+            format: wl_shm::Format::Argb8888,
+        },
+        destruction_hooks: Default::default(),
+    };
+    client.create_resource::<_, _, D>(dh, 1, data).unwrap()
+}
