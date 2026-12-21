@@ -19,7 +19,10 @@ use crate::{
 use std::{
     any::Any,
     collections::{HashMap, hash_map::Entry},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use super::{CommitCounter, DamageBag, DamageSet, DamageSnapshot, SurfaceView};
@@ -59,15 +62,18 @@ unsafe impl Sync for RendererSurfaceState {}
 #[derive(Debug)]
 struct InnerBuffer {
     buffer: WlBuffer,
+    released: AtomicBool,
     #[cfg(feature = "backend_drm")]
     acquire_point: Option<DrmSyncPoint>,
     #[cfg(feature = "backend_drm")]
     release_point: Option<DrmSyncPoint>,
 }
 
-impl Drop for InnerBuffer {
-    #[inline]
-    fn drop(&mut self) {
+impl InnerBuffer {
+    fn release(&self) {
+        if self.released.swap(true, Ordering::Relaxed) {
+            return;
+        }
         self.buffer.release();
         #[cfg(feature = "backend_drm")]
         if let Some(release_point) = &self.release_point {
@@ -75,6 +81,13 @@ impl Drop for InnerBuffer {
                 tracing::error!("Failed to signal syncobj release point: {}", err);
             }
         }
+    }
+}
+
+impl Drop for InnerBuffer {
+    #[inline]
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
@@ -90,6 +103,7 @@ impl Buffer {
         Self {
             inner: Arc::new(InnerBuffer {
                 buffer,
+                released: AtomicBool::new(false),
                 #[cfg(feature = "backend_drm")]
                 acquire_point: None,
                 #[cfg(feature = "backend_drm")]
@@ -104,10 +118,24 @@ impl Buffer {
         Self {
             inner: Arc::new(InnerBuffer {
                 buffer,
+                released: AtomicBool::new(false),
                 acquire_point: Some(acquire_point),
                 release_point: Some(release_point),
             }),
         }
+    }
+
+    /// Release the buffer to its client now instead of when the last clone of this is dropped.
+    ///
+    /// The client may write its next frame into the buffer at once, so call this only when nothing
+    /// reads the buffer any more: a `wl_shm` buffer every renderer has uploaded that no cursor or
+    /// overlay plane shows. Attaching the buffer again starts over with a release of its own.
+    pub fn release_early(&self) {
+        self.inner.release();
+    }
+
+    fn is_released(&self) -> bool {
+        self.inner.released.load(Ordering::Relaxed)
     }
 
     #[cfg(feature = "backend_drm")]
@@ -165,10 +193,15 @@ impl RendererSurfaceState {
                 self.buffer_scale = attrs.buffer_scale;
                 self.buffer_transform = attrs.buffer_transform.into();
 
-                if !self.buffer.as_ref().is_some_and(|b| b == buffer) {
+                if !self
+                    .buffer
+                    .as_ref()
+                    .is_some_and(|b| b == buffer && !b.is_released())
+                {
                     self.buffer = Some(Buffer {
                         inner: Arc::new(InnerBuffer {
                             buffer,
+                            released: AtomicBool::new(false),
                             #[cfg(feature = "backend_drm")]
                             acquire_point: syncobj_state.acquire_point.take(),
                             #[cfg(feature = "backend_drm")]
@@ -704,10 +737,10 @@ where
 
 #[cfg(all(test, feature = "renderer_gl"))]
 mod tests {
-    use std::os::unix::net::UnixStream;
+    use std::{io::Read, os::unix::net::UnixStream};
 
     use wayland_server::{
-        Client, Display,
+        Client, Display, Resource,
         backend::{ClientData, ClientId, DisconnectReason},
     };
 
@@ -754,12 +787,12 @@ mod tests {
     crate::delegate_dispatch2!(TestState);
 
     struct Fixture {
-        _display: Display<TestState>,
+        display: Display<TestState>,
         state: TestState,
         surface: WlSurface,
         buffer: WlBuffer,
         renderer: GlesRenderer,
-        _peer: UnixStream,
+        peer: UnixStream,
     }
 
     impl Fixture {
@@ -767,6 +800,7 @@ mod tests {
             let display = Display::<TestState>::new().unwrap();
             let mut dh = display.handle();
             let (server, peer) = UnixStream::pair().unwrap();
+            peer.set_nonblocking(true).unwrap();
             let client = dh
                 .insert_client(server, Arc::new(TestClientData::default()))
                 .unwrap();
@@ -776,10 +810,10 @@ mod tests {
             Fixture {
                 surface: SurfaceUserData::test_surface::<TestState>(&client, &dh),
                 buffer: test_buffer::<TestState>(&client, &dh, 4, 4),
-                _display: display,
+                display,
                 state,
                 renderer: test_renderer(),
-                _peer: peer,
+                peer,
             }
         }
 
@@ -806,6 +840,32 @@ mod tests {
                 state.texture::<GlesTexture>(id).unwrap().tex_id()
             })
             .unwrap()
+        }
+
+        /// How many releases of the buffer the client was sent since the last call.
+        fn releases(&mut self) -> usize {
+            self.display.flush_clients().unwrap();
+            let mut sent = Vec::new();
+            let _ = self.peer.read_to_end(&mut sent);
+            let words: Vec<u32> = sent
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|word| u32::from_ne_bytes(*word))
+                .collect();
+            let mut at = 0;
+            let mut releases = 0;
+            while at < words.len() {
+                let (object, size, opcode) = (words[at], words[at + 1] >> 16, words[at + 1] & 0xffff);
+                releases += (object == self.buffer.id().protocol_id() && opcode == 0) as usize;
+                at += size as usize / 4;
+            }
+            releases
+        }
+
+        fn release_early(&self) {
+            with_renderer_surface_state(&self.surface, |state| state.buffer().unwrap().release_early())
+                .unwrap();
         }
 
         fn lives(&mut self, texture: u32) -> bool {
@@ -841,5 +901,44 @@ mod tests {
         let texture = f.show();
         compositor::destroy_for_test(&mut f.state, &f.surface);
         assert!(!f.lives(texture));
+    }
+
+    #[test]
+    fn a_shown_buffer_is_released_when_another_replaces_it() {
+        let mut f = Fixture::new();
+        f.show();
+        assert_eq!(f.releases(), 0);
+        f.show();
+        assert_eq!(f.releases(), 0, "the same buffer attached again is still held");
+        f.commit(BufferAssignment::Removed);
+        assert_eq!(f.releases(), 1);
+    }
+
+    #[test]
+    fn a_buffer_released_early_is_released_once_per_attach() {
+        let mut f = Fixture::new();
+        let texture = f.show();
+        f.release_early();
+        f.release_early();
+        assert_eq!(f.releases(), 1);
+        assert!(f.lives(texture), "the surface keeps its picture");
+
+        f.show();
+        assert_eq!(f.releases(), 0, "the first attach was released already");
+        f.release_early();
+        assert_eq!(f.releases(), 1, "and the second gets a release of its own");
+        f.commit(BufferAssignment::Removed);
+        assert_eq!(f.releases(), 0);
+    }
+
+    #[test]
+    fn a_reattached_buffer_is_held_until_released_again() {
+        let mut f = Fixture::new();
+        f.show();
+        f.release_early();
+        f.show();
+        assert_eq!(f.releases(), 1);
+        f.commit(BufferAssignment::Removed);
+        assert_eq!(f.releases(), 1);
     }
 }
