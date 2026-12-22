@@ -599,6 +599,15 @@ pub trait CompositorHandler {
         let _ = parent;
     }
 
+    /// Subsurface destruction handler
+    ///
+    /// The client destroyed the `wl_subsurface` that made `surface` a child of `parent`: `surface`
+    /// left the tree at once, without a commit of either.
+    fn subsurface_destroyed(&mut self, surface: &WlSurface, parent: &WlSurface) {
+        let _ = surface;
+        let _ = parent;
+    }
+
     /// Surface commit handler
     ///
     /// This is called when any changed state from a commit actually becomes visible.
