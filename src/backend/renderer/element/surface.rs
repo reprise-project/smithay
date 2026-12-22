@@ -351,6 +351,63 @@ impl<R: Renderer + ImportAll> WaylandSurfaceRenderElement<R> {
     }
 }
 
+/// `damage` of a buffer (its dimensions, scale and transform) shown through `view` as `dst_size`
+/// physical pixels, relative to the element, with the pixels around it that linear filtering
+/// blends it into.
+fn damage_on_output(
+    damage: &[Rectangle<i32, BufferCoords>],
+    (dimensions, buffer_scale, transform): (Size<i32, BufferCoords>, i32, Transform),
+    view: &SurfaceView,
+    dst_size: Size<i32, Physical>,
+    scale: Scale<f64>,
+) -> DamageSet<i32, Physical> {
+    // We calculate the scale between to rounded surface size and the scaled surface size and use it
+    // to scale the damage to the rounded surface size by multiplying the output scale with the
+    // result.
+    let surface_scale = dst_size.to_f64() / view.dst.to_f64().to_physical(scale);
+    let reach = Size::<i32, Physical>::from((
+        filter_reach(view.src.size.w * buffer_scale as f64, dst_size.w),
+        filter_reach(view.src.size.h * buffer_scale as f64, dst_size.h),
+    ));
+    damage
+        .iter()
+        .filter_map(|rect| {
+            rect.to_f64()
+                // first bring the damage into logical space
+                // Note: We use f64 for this as the damage could
+                // be not dividable by the buffer scale without
+                // a rest
+                .to_logical(buffer_scale as f64, transform, &dimensions.to_f64())
+                // then crop by the surface view (viewporter for example could define a src rect)
+                .intersection(view.src)
+                // move and scale the cropped rect (viewporter could define a dst size)
+                .map(|rect| view.rect_to_global(rect).to_i32_up::<i32>())
+                // now bring the damage to physical space
+                .map(|rect| rect.to_physical_precise_up(surface_scale * scale))
+        })
+        .filter_map(|mut rect: Rectangle<i32, Physical>| {
+            if rect.is_empty() || (reach.w == 0 && reach.h == 0) {
+                return Some(rect);
+            }
+            rect.loc -= reach.to_point();
+            rect.size += reach + reach;
+            rect.intersection(Rectangle::from_size(dst_size))
+        })
+        .collect()
+}
+
+/// How many pixels past its own a texel shows in, with `texels` stretched over `pixels` by linear
+/// filtering: it reaches half a texel past its edge, a pixel samples at its centre.
+fn filter_reach(texels: f64, pixels: i32) -> i32 {
+    // Less of a texel than this changes no 8-bit colour.
+    const UNSEEN: f64 = 1.0 / 512.0;
+    if texels <= 0.0 {
+        return 0;
+    }
+    let stretch = pixels as f64 / texels;
+    ((stretch - 1.0) / 2.0 - UNSEEN).ceil().max(0.0) as i32
+}
+
 impl<R: Renderer + ImportAll> Element for WaylandSurfaceRenderElement<R> {
     fn id(&self) -> &Id {
         &self.id
@@ -377,38 +434,12 @@ impl<R: Renderer + ImportAll> Element for WaylandSurfaceRenderElement<R> {
     }
 
     fn damage_since(&self, scale: Scale<f64>, commit: Option<CommitCounter>) -> DamageSet<i32, Physical> {
-        let dst_size = self.size(scale);
-        self.damage
+        let damage = self
+            .damage
             .damage_since(commit)
-            .unwrap_or_else(|| DamageSet::from_slice(&[Rectangle::from_size(self.buffer_dimensions)]))
-            .iter()
-            .filter_map(|rect| {
-                rect.to_f64()
-                    // first bring the damage into logical space
-                    // Note: We use f64 for this as the damage could
-                    // be not dividable by the buffer scale without
-                    // a rest
-                    .to_logical(
-                        self.buffer_scale as f64,
-                        self.buffer_transform,
-                        &self.buffer_dimensions.to_f64(),
-                    )
-                    // then crop by the surface view (viewporter for example could define a src rect)
-                    .intersection(self.view.src)
-                    // move and scale the cropped rect (viewporter could define a dst size)
-                    .map(|rect| self.view.rect_to_global(rect).to_i32_up::<i32>())
-                    // now bring the damage to physical space
-                    .map(|rect| {
-                        // We calculate the scale between to rounded
-                        // surface size and the scaled surface size
-                        // and use it to scale the damage to the rounded
-                        // surface size by multiplying the output scale
-                        // with the result.
-                        let surface_scale = dst_size.to_f64() / self.view.dst.to_f64().to_physical(scale);
-                        rect.to_physical_precise_up(surface_scale * scale)
-                    })
-            })
-            .collect::<DamageSet<_, _>>()
+            .unwrap_or_else(|| DamageSet::from_slice(&[Rectangle::from_size(self.buffer_dimensions)]));
+        let buffer = (self.buffer_dimensions, self.buffer_scale, self.buffer_transform);
+        damage_on_output(&damage, buffer, &self.view, self.size(scale), scale)
     }
 
     fn opaque_regions(&self, scale: Scale<f64>) -> OpaqueRegions<i32, Physical> {
@@ -470,5 +501,92 @@ where
             ),
             WaylandSurfaceTexture::SolidColor(color) => frame.draw_solid(dst, damage, color * self.alpha),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The damage of texels (10, 6) 4x2 in a buffer of `dimensions` at `buffer_scale`, shown whole
+    /// as `dst` on an output of `scale`.
+    fn shown(
+        dimensions: (i32, i32),
+        buffer_scale: i32,
+        transform: Transform,
+        dst: (i32, i32),
+        scale: f64,
+    ) -> Vec<Rectangle<i32, Physical>> {
+        let dimensions = Size::<i32, BufferCoords>::from(dimensions);
+        let view = SurfaceView {
+            src: Rectangle::from_size(dimensions.to_logical(buffer_scale, transform).to_f64()),
+            dst: dst.into(),
+            offset: (0, 0).into(),
+        };
+        let size = view.dst.to_f64().to_physical(scale).to_i32_round();
+        let damage = [Rectangle::new((10, 6).into(), (4, 2).into())];
+        let buffer = (dimensions, buffer_scale, transform);
+        damage_on_output(&damage, buffer, &view, size, scale.into()).to_vec()
+    }
+
+    fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Physical> {
+        Rectangle::new((x, y).into(), (w, h).into())
+    }
+
+    #[test]
+    fn damage_of_a_buffer_shown_pixel_for_pixel_stays_its_own() {
+        let n = Transform::Normal;
+        assert_eq!(shown((100, 50), 1, n, (100, 50), 1.0), [rect(10, 6, 4, 2)]);
+        assert_eq!(shown((100, 50), 2, n, (50, 25), 2.0), [rect(10, 6, 4, 2)]);
+        // A viewport that sizes a buffer drawn for the output's scale.
+        assert_eq!(shown((200, 100), 1, n, (100, 50), 2.0), [rect(10, 6, 4, 2)]);
+        // Logical pixels of 1.5 device pixels round it out, no more.
+        assert_eq!(shown((150, 75), 1, n, (100, 50), 1.5), [rect(9, 6, 6, 3)]);
+    }
+
+    #[test]
+    fn damage_of_a_stretched_buffer_takes_the_pixels_filtering_blends_it_into() {
+        let n = Transform::Normal;
+        assert_eq!(shown((100, 50), 1, n, (100, 50), 2.0), [rect(19, 11, 10, 6)]);
+        assert_eq!(shown((100, 50), 1, n, (100, 50), 1.5), [rect(14, 8, 8, 5)]);
+        // At 4 a texel shows in the second pixel past its edge too.
+        assert_eq!(shown((100, 50), 1, n, (100, 50), 4.0), [rect(38, 22, 20, 12)]);
+    }
+
+    #[test]
+    fn a_buffer_stretched_one_way_grows_its_damage_that_way_alone() {
+        let n = Transform::Normal;
+        assert_eq!(shown((100, 50), 1, n, (200, 50), 1.0), [rect(19, 6, 10, 2)]);
+        let turned = shown((100, 50), 1, Transform::_90, (50, 200), 1.0);
+        let [r] = turned[..] else {
+            panic!("one rectangle, not {turned:?}")
+        };
+        assert_eq!((r.size.w, r.size.h), (2, 10));
+    }
+
+    #[test]
+    fn grown_damage_ends_at_the_surface() {
+        let size = Size::<i32, BufferCoords>::from((20, 10));
+        let view = SurfaceView {
+            src: Rectangle::from_size((20.0, 10.0).into()),
+            dst: (20, 10).into(),
+            offset: (0, 0).into(),
+        };
+        let whole = damage_on_output(
+            &[Rectangle::from_size(size)],
+            (size, 1, Transform::Normal),
+            &view,
+            (40, 20).into(),
+            2.0.into(),
+        );
+        assert_eq!(whole.to_vec(), [rect(0, 0, 40, 20)]);
+    }
+
+    #[test]
+    fn a_shrunk_buffer_reaches_no_further() {
+        assert_eq!(filter_reach(200.0, 100), 0);
+        assert_eq!(filter_reach(152.0, 152), 0);
+        assert_eq!(filter_reach(151.0, 152), 1);
+        assert_eq!(filter_reach(0.0, 10), 0);
     }
 }
