@@ -369,6 +369,10 @@ fn damage_on_output(
         filter_reach(view.src.size.w * buffer_scale as f64, dst_size.w),
         filter_reach(view.src.size.h * buffer_scale as f64, dst_size.h),
     ));
+    // Filtering blends the texel just outside a crop into the surface's edge too.
+    let texel = |reach: i32| if reach > 0 { 1.0 / buffer_scale as f64 } else { 0.0 };
+    let margin = Size::<f64, Logical>::from((texel(reach.w), texel(reach.h)));
+    let src = Rectangle::new(view.src.loc - margin.to_point(), view.src.size + margin + margin);
     damage
         .iter()
         .filter_map(|rect| {
@@ -379,7 +383,7 @@ fn damage_on_output(
                 // a rest
                 .to_logical(buffer_scale as f64, transform, &dimensions.to_f64())
                 // then crop by the surface view (viewporter for example could define a src rect)
-                .intersection(view.src)
+                .intersection(src)
                 // move and scale the cropped rect (viewporter could define a dst size)
                 .map(|rect| view.rect_to_global(rect).to_i32_up::<i32>())
                 // now bring the damage to physical space
@@ -580,6 +584,33 @@ mod tests {
             2.0.into(),
         );
         assert_eq!(whole.to_vec(), [rect(0, 0, 40, 20)]);
+    }
+
+    #[test]
+    fn damage_beside_a_stretched_crop_takes_the_edge_it_blends_into() {
+        let beside = |x: i32, src_x: f64, dst: (i32, i32)| {
+            let view = SurfaceView {
+                src: Rectangle::new((src_x, 0.0).into(), (20.0, 10.0).into()),
+                dst: (20, 10).into(),
+                offset: (0, 0).into(),
+            };
+            damage_on_output(
+                &[Rectangle::new((x, 4).into(), (1, 1).into())],
+                ((100, 10).into(), 1, Transform::Normal),
+                &view,
+                dst.into(),
+                (dst.0 as f64 / 20.0).into(),
+            )
+            .to_vec()
+        };
+        assert_eq!(beside(29, 30.0, (40, 20)), [rect(0, 7, 1, 4)], "left of it");
+        assert_eq!(beside(50, 30.0, (40, 20)), [rect(39, 7, 1, 4)], "right of it");
+        assert_eq!(beside(28, 30.0, (40, 20)), [], "two texels off shows nowhere");
+        assert_eq!(
+            beside(29, 30.0, (20, 10)),
+            [],
+            "nor does any beside a crop shown 1:1"
+        );
     }
 
     #[test]
