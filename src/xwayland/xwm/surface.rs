@@ -172,6 +172,7 @@ pub(crate) struct SharedSurfaceState {
     class: String,
     instance: String,
     startup_id: Option<String>,
+    user_time: Option<u32>,
     pid: Option<u32>,
     protocols: Protocols,
     hints: Option<WmHints>,
@@ -381,6 +382,7 @@ impl X11Surface {
                 class: String::from(""),
                 instance: String::from(""),
                 startup_id: None,
+                user_time: None,
                 pid: None,
                 protocols: Vec::new(),
                 hints: None,
@@ -1113,6 +1115,16 @@ impl X11Surface {
         self.state.lock().unwrap().startup_id.clone()
     }
 
+    /// Returns the X11 timestamp of the last user activity in the underlying X11 window, as its
+    /// client gave it when it last asked to map the window
+    ///
+    /// Corresponds to `_NET_WM_USER_TIME` on the window, or on the window its
+    /// `_NET_WM_USER_TIME_WINDOW` names. `Some(0)` asks that the window not be given the focus as
+    /// it maps. Later changes are not tracked.
+    pub fn user_time(&self) -> Option<u32> {
+        self.state.lock().unwrap().user_time
+    }
+
     /// Returns the PID of the underlying X11 window
     pub fn pid(&self) -> Option<u32> {
         self.state.lock().unwrap().pid
@@ -1746,6 +1758,21 @@ impl X11Surface {
         Ok(())
     }
 
+    pub(super) fn update_user_time(&self) -> Result<(), ConnectionError> {
+        let named = self
+            .read_property_u32(self.window, self.atoms._NET_WM_USER_TIME_WINDOW, AtomEnum::WINDOW)?
+            .filter(|window| *window != x11rb::NONE);
+        let mut user_time = None;
+        for window in named.into_iter().chain([self.window]) {
+            user_time = self.read_property_u32(window, self.atoms._NET_WM_USER_TIME, AtomEnum::CARDINAL)?;
+            if user_time.is_some() {
+                break;
+            }
+        }
+        self.state.lock().unwrap().user_time = user_time;
+        Ok(())
+    }
+
     fn update_pid(&self) -> Result<(), ConnectionError> {
         if let Some(pid) = self.read_window_property_u32(self.atoms._NET_WM_PID)? {
             let mut state = self.state.lock().unwrap();
@@ -1991,9 +2018,18 @@ impl X11Surface {
     }
 
     fn read_window_property_u32(&self, atom: impl Into<Atom>) -> Result<Option<u32>, ConnectionError> {
+        self.read_property_u32(self.window, atom, AtomEnum::CARDINAL)
+    }
+
+    fn read_property_u32(
+        &self,
+        window: X11Window,
+        atom: impl Into<Atom>,
+        type_: AtomEnum,
+    ) -> Result<Option<u32>, ConnectionError> {
         let conn = self.conn.upgrade().ok_or(ConnectionError::UnknownError)?;
         let reply = match conn
-            .get_property(false, self.window, atom, AtomEnum::CARDINAL, 0, 1)?
+            .get_property(false, window, atom, type_, 0, 1)?
             .reply_unchecked()
         {
             Ok(Some(reply)) => reply,

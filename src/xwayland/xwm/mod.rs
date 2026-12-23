@@ -246,6 +246,8 @@ mod atoms {
             _NET_WM_MOVERESIZE,
             _NET_WM_PID,
             _NET_WM_WINDOW_OPACITY,
+            _NET_WM_USER_TIME,
+            _NET_WM_USER_TIME_WINDOW,
             _NET_WM_WINDOW_TYPE,
             _NET_WM_WINDOW_TYPE_COMBO,
             _NET_WM_WINDOW_TYPE_DESKTOP,
@@ -1047,6 +1049,8 @@ impl X11Wm {
             atoms._NET_SHOWING_DESKTOP,
             atoms._NET_WM_OPAQUE_REGION,
             atoms._NET_WM_PING,
+            atoms._NET_WM_USER_TIME,
+            atoms._NET_WM_USER_TIME_WINDOW,
             atoms._GTK_FRAME_EXTENTS,
         ];
         let net_supported = if sync_supported {
@@ -1925,6 +1929,9 @@ where
                     // Read initial _NET_WM_DESKTOP set by the client before mapping.  The client
                     // can set this to request which workspace it should first appear on.
                     surface.update_net_wm_desktop()?;
+
+                    // Read once per map: clients update it with every key and button press.
+                    surface.update_user_time()?;
 
                     if let Ok(Some(hints)) = WmHints::get(&*conn, win)?.reply_unchecked() {
                         let mut state = surface.state.lock().unwrap();
