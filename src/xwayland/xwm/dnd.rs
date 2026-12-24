@@ -14,7 +14,7 @@ use rustix::fs::OFlags;
 use smallvec::SmallVec;
 use tracing::{debug, trace, warn};
 #[cfg(feature = "wayland_frontend")]
-use wayland_server::DisplayHandle;
+use wayland_server::{DisplayHandle, Resource};
 use x11rb::{
     CURRENT_TIME,
     connection::Connection as _,
@@ -38,9 +38,12 @@ use crate::{
         pointer::Focus,
     },
     utils::{IsAlive, Logical, Point, Serial},
-    wayland::selection::{MAX_MIME_TYPE_LEN, MAX_MIME_TYPES},
+    wayland::{
+        seat::WaylandFocus,
+        selection::{MAX_MIME_TYPE_LEN, MAX_MIME_TYPES},
+    },
     xwayland::{
-        X11Surface, XwmHandler,
+        X11Surface, XWaylandClientData, XwmHandler,
         xwm::{
             Atoms, OwnedX11Window, XwmId, atom_from_mime, mime_from_atom,
             selection::{PendingTransfers, XWmSelection},
@@ -181,7 +184,8 @@ impl XWmDnd {
         }
 
         trace!("New XDND selection from {}", event.owner);
-        // figure out, if we have a grab
+        // figure out, if we have a grab. Any client may take the selection at any time, so only a
+        // press in an X11 window starts a drag.
         let ptr_grab = data
             .seat_state()
             .seats
@@ -189,7 +193,10 @@ impl XWmDnd {
             .flat_map(|seat| {
                 seat.get_pointer().and_then(|ptr| {
                     ptr.with_grab(|serial, grab| (seat.clone(), serial, grab.start_data().clone()))
-                        .filter(|(_, _, start_data)| start_data.button == BTN_LEFT)
+                        .filter(|(_, _, start_data)| {
+                            start_data.button == BTN_LEFT
+                                && start_data.focus.as_ref().is_some_and(|(f, _)| in_xwayland(f))
+                        })
                 })
             })
             .max_by(|(_, s1, _), (_, s2, _)| s1.partial_cmp(s2).unwrap_or(cmp::Ordering::Equal));
@@ -200,7 +207,11 @@ impl XWmDnd {
             .iter()
             .flat_map(|seat| {
                 seat.get_touch().and_then(|touch| {
-                    touch.with_grab(|serial, grab| (seat.clone(), serial, grab.start_data().clone()))
+                    touch
+                        .with_grab(|serial, grab| (seat.clone(), serial, grab.start_data().clone()))
+                        .filter(|(_, _, start_data)| {
+                            start_data.focus.as_ref().is_some_and(|(f, _)| in_xwayland(f))
+                        })
                 })
             })
             .max_by(|(_, s1, _), (_, s2, _)| s1.partial_cmp(s2).unwrap_or(cmp::Ordering::Equal));
@@ -914,6 +925,14 @@ fn xdnd_root_position(location: Point<i32, Logical>, client_scale: f64) -> u32 {
     let location = location.to_client_precise_round::<_, i32>(client_scale);
     let half = |v: i32| v.clamp(i16::MIN.into(), i16::MAX.into()) as i16 as u16 as u32;
     (half(location.x) << 16) | half(location.y)
+}
+
+/// Whether `focus` is a surface of an Xwayland server.
+fn in_xwayland(focus: &impl WaylandFocus) -> bool {
+    focus
+        .wl_surface()
+        .and_then(|s| s.client())
+        .is_some_and(|c| c.get_data::<XWaylandClientData>().is_some())
 }
 
 fn get_proxy_window(
