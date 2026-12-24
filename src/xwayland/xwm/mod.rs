@@ -1601,11 +1601,7 @@ impl X11Wm {
             .conn
             .randr_get_output_info(current_primary, res.config_timestamp)?
             .reply()?;
-        Ok(Some(
-            std::str::from_utf8(&info.name)
-                .expect("X11 protocol violation, output name not utf-8")
-                .to_string(),
-        ))
+        Ok(Some(String::from_utf8_lossy(&info.name).into_owned()))
     }
 
     /// Updates the primary output as advertised by xrandr
@@ -1634,8 +1630,7 @@ impl X11Wm {
                 .conn
                 .randr_get_output_info(output_xid, res.config_timestamp)?
                 .reply()?;
-            let name =
-                std::str::from_utf8(&info.name).expect("X11 protocol violation, output name not utf-8");
+            let name = String::from_utf8_lossy(&info.name);
             if name == output.name() {
                 // we got our output
                 if output_xid != current_primary {
@@ -2707,7 +2702,7 @@ where
         Event::ClientMessage(msg) => {
             if let Some(reply) = conn.get_atom_name(msg.type_)?.reply_unchecked()? {
                 trace!(
-                    event = std::str::from_utf8(&reply.name).unwrap(),
+                    event = %String::from_utf8_lossy(&reply.name),
                     message = ?msg,
                     "got X11 client event message",
                 );
@@ -3015,10 +3010,9 @@ where
                         _ => {
                             debug!(
                                 "Unhandled WM_PROTOCOLS client msg of type {:?}",
-                                String::from_utf8(
-                                    conn.get_atom_name(data[0])?.reply_unchecked()?.unwrap().name
-                                )
-                                .ok()
+                                conn.get_atom_name(data[0])?
+                                    .reply_unchecked()?
+                                    .map(|reply| String::from_utf8(reply.name)),
                             )
                         }
                     }
@@ -3061,7 +3055,9 @@ where
                 x => {
                     debug!(
                         "Unhandled client msg of type {:?}",
-                        String::from_utf8(conn.get_atom_name(x)?.reply_unchecked()?.unwrap().name).ok()
+                        conn.get_atom_name(x)?
+                            .reply_unchecked()?
+                            .map(|reply| String::from_utf8(reply.name)),
                     )
                 }
             }
@@ -3075,7 +3071,7 @@ where
                     .output;
                 if current_primary != xwm.randr_primary {
                     xwm.randr_primary = current_primary;
-                    let primary_name = xwm.get_randr_primary_output().unwrap();
+                    let primary_name = xwm.get_randr_primary_output()?;
                     drop(_guard);
 
                     state.randr_primary_output_change(xwm_id, primary_name);
