@@ -45,7 +45,7 @@ use crate::{
     xwayland::{
         X11Surface, XWaylandClientData, XwmHandler,
         xwm::{
-            Atoms, OwnedX11Window, XwmId, atom_from_mime, mime_from_atom,
+            Atoms, OwnedX11Window, ServerWait, XwmId, atom_from_mime, mime_from_atom,
             selection::{PendingTransfers, XWmSelection},
         },
     },
@@ -792,6 +792,7 @@ impl Source for XwmDndSource {
             trace!("XDND Transfer from xwayland -> wayland");
 
             if let Some(timestamp) = state.last_timestamp {
+                let _wait = ServerWait::begin();
                 let Ok(Some(atom)) = atom_from_mime(mime_type, &conn, &self.atoms) else {
                     warn!("Unable to determine atom for mime_type ({})", mime_type);
                     return;
@@ -1004,6 +1005,7 @@ impl<D: XwmHandler + SeatHandler> DndFocus<D> for X11Surface {
                     .ok()?;
             }
 
+            let _wait = ServerWait::begin();
             let proxy = get_proxy_window(self.window_id(), &xwm.conn, &self.atoms).ok()?;
             let proxy_or_window = proxy.unwrap_or(self.window_id());
 

@@ -213,10 +213,13 @@ pub mod settings;
 use settings::{NameError, Value, XSettings};
 mod selection;
 mod surface;
+mod wait;
 use self::dnd::XWmDnd;
 pub use self::dnd::XwmOfferData;
 use self::selection::*;
 pub use self::surface::*;
+use self::wait::ServerWait;
+pub use self::wait::observe_server_waits;
 
 #[allow(missing_docs)]
 mod atoms {
@@ -942,6 +945,7 @@ impl X11Wm {
         <D as SeatHandler>::TouchFocus: DndFocus<D>,
         D: 'static,
     {
+        let _wait = ServerWait::begin();
         let id = XwmId(xwm_id::next());
         let span = debug_span!("xwayland_wm", id = id.0);
         let _guard = span.enter();
@@ -1182,6 +1186,7 @@ impl X11Wm {
             calloop::channel::Event::Msg(event) => {
                 if let Some(event_handle) = event_handle.upgrade() {
                     let conn = Arc::clone(&data.xwm_state(id).conn);
+                    let _wait = ServerWait::begin();
                     if let Err(err) = handle_event(&event_handle, &dh, data, id, event) {
                         warn!(id = id.0, err = ?err, "Failed to handle X11 event");
                     }
@@ -1230,6 +1235,7 @@ impl X11Wm {
             client: selection.owner,
             mask: ClientIdMask::LOCAL_CLIENT_PID,
         };
+        let _wait = ServerWait::begin();
         let reply = query_client_ids(&*self.conn, &[spec]).ok()?.reply().ok()?;
         reply
             .ids
@@ -1503,6 +1509,7 @@ impl X11Wm {
             "Send request from XWayland",
         );
 
+        let _wait = ServerWait::begin();
         let atom = atom_from_mime(&mime_type, &self.conn, &self.atoms)?
             .ok_or(SelectionError::UnableToDetermineAtom)?;
 
@@ -2502,6 +2509,7 @@ where
                                 };
 
                                 if let Some(transfer) = selection.outgoing.get_mut(&requestor) {
+                                    let _wait = ServerWait::begin();
                                     match read_selection_callback(&xwm.conn, &xwm.atoms, fd.as_fd(), transfer)
                                     {
                                         Ok(OutgoingAction::WaitForReadable) => {
