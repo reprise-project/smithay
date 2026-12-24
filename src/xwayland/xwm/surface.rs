@@ -63,7 +63,7 @@ use x11rb::{
     x11_utils::X11Error,
 };
 
-use super::{X11Wm, XwmId, send_configure_notify};
+use super::{X11Wm, XwmId, send_configure_notify, wait::ServerWait};
 
 /// X11 window managed by an [`X11Wm`](super::X11Wm)
 #[derive(Debug, Clone)]
@@ -966,6 +966,7 @@ impl X11Surface {
                     let update_opaque_region_if_needed = || {
                         if state.lock().unwrap().opaque_region_dirty {
                             if let Some(conn) = conn.upgrade() {
+                                let _wait = ServerWait::begin();
                                 if let Ok(opaque_region) =
                                     fetch_opaque_regions(&conn, window, property_atom, client_scale.as_ref())
                                 {
@@ -2111,6 +2112,7 @@ impl X11Surface {
     pub fn get_client_pid(&self) -> Result<u32, Box<dyn std::error::Error>> {
         if let Some(connection) = self.conn.upgrade() {
             let window = self.window;
+            let _wait = ServerWait::begin();
 
             match query_client_ids(
                 &connection,
