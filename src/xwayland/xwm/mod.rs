@@ -601,6 +601,14 @@ pub trait XwmHandler {
         );
     }
 
+    /// An X client took a selection and has not said yet what it offers.
+    ///
+    /// [`XwmHandler::new_selection`] follows once it lists its types, which it may never do. A
+    /// read of the selection asks the new owner from here on.
+    fn selection_owner_changed(&mut self, xwm: XwmId, selection: SelectionTarget) {
+        let _ = (xwm, selection);
+    }
+
     /// A new selection was set by an X client with provided mime_types
     fn new_selection(&mut self, xwm: XwmId, selection: SelectionTarget, mime_types: Vec<String>) {
         let _ = (xwm, selection, mime_types);
@@ -2212,14 +2220,19 @@ where
                 return Ok(());
             }
 
+            // The new owner may answer a read meant for the old one. Its answer comes after this
+            // event, so every read still unanswered goes.
+            selection.pending_transfers.lock().unwrap().clear();
+
+            let (window, atom, type_) = (*selection.window, selection.atom, selection.type_());
+            let atoms = xwm.atoms;
+            drop(_guard);
+            if let Some(type_) = type_ {
+                state.selection_owner_changed(xwm_id, type_);
+            }
+
             // Actually query the new selection, which will give us a SelectionNotify event
-            conn.convert_selection(
-                *selection.window,
-                selection.atom,
-                xwm.atoms.TARGETS,
-                xwm.atoms._WL_SELECTION,
-                n.timestamp,
-            )?;
+            conn.convert_selection(window, atom, atoms.TARGETS, atoms._WL_SELECTION, n.timestamp)?;
         }
         Event::SelectionNotify(n) => {
             let selection = match n.selection {
