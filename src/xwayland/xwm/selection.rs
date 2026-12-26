@@ -137,6 +137,25 @@ pub struct IncomingTransfer {
     pub incr_done: bool,
 }
 
+/// The window that the owner's answer to one read of a selection comes to.
+pub fn read_window(conn: &Arc<RustConnection>, root: X11Window) -> Result<OwnedX11Window, ReplyOrIdError> {
+    let window = conn.generate_id()?;
+    conn.create_window(
+        x11rb::COPY_DEPTH_FROM_PARENT,
+        window,
+        root,
+        0,
+        0,
+        1,
+        1,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        x11rb::COPY_FROM_PARENT,
+        &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+    )?;
+    Ok(OwnedX11Window::new(window, conn))
+}
+
 impl fmt::Debug for IncomingTransfer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("IncomingTransfer")

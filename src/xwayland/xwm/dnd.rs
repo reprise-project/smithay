@@ -8,7 +8,7 @@ use std::{
     },
 };
 
-use calloop::LoopHandle;
+use calloop::{LoopHandle, ping::Ping};
 use portable_atomic::AtomicF64;
 use rustix::fs::OFlags;
 use smallvec::SmallVec;
@@ -46,7 +46,7 @@ use crate::{
         X11Surface, XWaylandClientData, XwmHandler,
         xwm::{
             Atoms, OwnedX11Window, ServerWait, XwmId, atom_from_mime, mime_from_atom,
-            selection::{PendingTransfers, XWmSelection},
+            selection::{PendingTransfers, XWmSelection, read_window},
         },
     },
 };
@@ -62,10 +62,17 @@ pub struct XWmDnd {
     pub active_offer: Option<XwmActiveOffer>,
     pub active_drag: Option<XwmActiveDrag>,
     pub xdnd_active: Arc<AtomicBool>,
+    /// Starts the deadline of the reads that a drag asked for.
+    read_asked: Ping,
 }
 
 impl XWmDnd {
-    pub fn new(conn: &Arc<RustConnection>, screen: &Screen, atoms: &Atoms) -> Result<Self, ReplyOrIdError> {
+    pub fn new(
+        conn: &Arc<RustConnection>,
+        screen: &Screen,
+        atoms: &Atoms,
+        read_asked: Ping,
+    ) -> Result<Self, ReplyOrIdError> {
         let selection = XWmSelection::new(conn, screen, atoms, atoms.XdndSelection)?;
 
         conn.change_property32(
@@ -82,6 +89,7 @@ impl XWmDnd {
             active_offer: None,
             active_drag: None,
             xdnd_active: Arc::new(AtomicBool::new(false)),
+            read_asked,
         })
     }
 
@@ -270,21 +278,23 @@ impl XWmDnd {
             },
             active_action: DndAction::None,
             last_timestamp: None,
+            unasked: Vec::new(),
             version: 0,
         }));
         let source = XwmDndSource {
             xwm: id,
             conn: Arc::downgrade(&xwm.conn),
+            root: xwm.screen.root,
             atoms: xwm.atoms,
             target: window.clone(),
             state: state.clone(),
             pending_transfers: xwm.dnd.selection.pending_transfers.clone(),
+            read_asked: xwm.dnd.read_asked.clone(),
         };
         xwm.dnd.active_drag = Some(XwmActiveDrag {
             target: window,
             owner: xwm.dnd.selection.owner,
             state,
-            pending_transfers: xwm.dnd.selection.pending_transfers.clone(),
         });
         xwm.dnd.xdnd_active.store(true, Ordering::Release);
 
@@ -529,36 +539,10 @@ impl XWmDnd {
                 EventMask::NO_EVENT,
                 ClientMessageEvent::new(32, source, self.selection.atoms.XdndStatus, data),
             )?;
-            self.selection.conn.flush()?;
-
-            if matches!(&drag_state.wayland, &WlState::GotFd(_, _)) {
-                let mut wl_state = WlState::Active;
-                std::mem::swap(&mut drag_state.wayland, &mut wl_state);
-
-                let WlState::GotFd(mime_type, fd) = wl_state else {
-                    unreachable!()
-                };
-
-                let Some(atom) = atom_from_mime(&mime_type, &self.selection.conn, &self.selection.atoms)?
-                else {
-                    warn!("Unable to determine atom for mime_type ({})", mime_type);
-                    return Ok(());
-                };
-
-                drag.pending_transfers
-                    .lock()
-                    .unwrap()
-                    .insert(*drag.target, (drag.target.clone(), fd));
-
-                self.selection.conn.convert_selection(
-                    drag.owner,
-                    self.selection.atoms.XdndSelection,
-                    atom,
-                    self.selection.atoms._WL_SELECTION,
-                    drag_state.last_timestamp.unwrap(),
-                )?;
-                self.selection.conn.flush()?;
+            if !drag_state.drop_awaited() {
+                drag_state.ask(&self.selection.conn, &self.selection.atoms)?;
             }
+            self.selection.conn.flush()?;
         }
         Ok(())
     }
@@ -581,8 +565,9 @@ impl XWmDnd {
 
             state.x11 = X11State::Left;
 
-            if matches!(&state.wayland, &WlState::GotFd(_, _) | &WlState::Dropped) {
+            if matches!(&state.wayland, &WlState::Dropped) {
                 state.wayland = WlState::Finished;
+                self.selection.pending_transfers.lock().unwrap().clear();
             }
             if matches!(&state.wayland, &WlState::Cancelled | &WlState::Finished) {
                 std::mem::drop(state);
@@ -613,8 +598,8 @@ impl XWmDnd {
             let conn = &self.selection.conn;
             let atoms = &self.selection.atoms;
 
-            let failed = || -> Result<(), ReplyOrIdError> {
-                drag.pending_transfers.lock().unwrap().remove(&drag.target);
+            if matches!(&state.wayland, &WlState::Cancelled | &WlState::Finished) {
+                self.selection.pending_transfers.lock().unwrap().clear();
 
                 let data = [*drag.target, 0, 0, 0, 0];
                 conn.send_event(
@@ -624,12 +609,6 @@ impl XWmDnd {
                     ClientMessageEvent::new(32, source, atoms.XdndFinished, data),
                 )?;
                 conn.flush()?;
-
-                Ok(())
-            };
-
-            if matches!(&state.wayland, &WlState::Cancelled | &WlState::Finished) {
-                failed()?;
                 return Ok(());
             }
 
@@ -637,38 +616,9 @@ impl XWmDnd {
                 state.last_timestamp = Some(data[2]);
             }
 
-            if matches!(&state.wayland, &WlState::GotFd(_, _)) {
-                let mut wl_state = WlState::Dropped;
-                std::mem::swap(&mut state.wayland, &mut wl_state);
-
-                let WlState::GotFd(mime_type, fd) = wl_state else {
-                    unreachable!()
-                };
-
-                drag.pending_transfers
-                    .lock()
-                    .unwrap()
-                    .insert(*drag.target, (drag.target.clone(), fd));
-
-                let Some(atom) = atom_from_mime(&mime_type, &self.selection.conn, &self.selection.atoms)?
-                else {
-                    warn!("Unable to determine atom for mime_type ({})", mime_type);
-
-                    failed()?;
-                    return Ok(());
-                };
-
-                conn.convert_selection(
-                    drag.owner,
-                    atoms.XdndSelection,
-                    atom,
-                    atoms._WL_SELECTION,
-                    state.last_timestamp.unwrap_or(x11rb::CURRENT_TIME),
-                )?;
-                conn.flush()?;
-            }
-
             state.x11 = X11State::Dropped;
+            state.ask(conn, atoms)?;
+            conn.flush()?;
         }
         Ok(())
     }
@@ -707,7 +657,6 @@ enum WlState {
     Active,
     Cancelled,
     Dropped,
-    GotFd(String, OwnedFd),
     Finished,
 }
 
@@ -721,10 +670,35 @@ struct XwmSourceState {
     pending_configure: Option<(u16, u16)>,
 
     active_action: DndAction,
+    /// Of the last XdndPosition or XdndDrop: the source finds a read's drag by it.
     last_timestamp: Option<u32>,
+    /// The windows and types of the reads that wait for a timestamp.
+    unasked: Vec<(X11Window, Atom)>,
     version: u32,
 
     metadata: SourceMetadata,
+}
+
+impl XwmSourceState {
+    /// The drop is done and its XdndDrop still on the way. A source that let go of the drag knows
+    /// the drop's timestamp only.
+    fn drop_awaited(&self) -> bool {
+        matches!(self.wayland, WlState::Dropped) && self.x11 != X11State::Dropped
+    }
+
+    /// Asks the source for every read that waited.
+    fn ask(&mut self, conn: &RustConnection, atoms: &Atoms) -> Result<(), ConnectionError> {
+        for (window, target) in self.unasked.drain(..) {
+            conn.convert_selection(
+                window,
+                atoms.XdndSelection,
+                target,
+                atoms._WL_SELECTION,
+                self.last_timestamp.unwrap_or(CURRENT_TIME),
+            )?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -733,19 +707,20 @@ pub struct XwmActiveDrag {
     owner: X11Window,
 
     state: Arc<Mutex<XwmSourceState>>,
-    pending_transfers: Arc<Mutex<PendingTransfers>>,
 }
 
 #[derive(Debug)]
 pub struct XwmDndSource {
     xwm: XwmId,
     conn: Weak<RustConnection>,
+    root: X11Window,
     atoms: Atoms,
 
     target: OwnedX11Window,
 
     state: Arc<Mutex<XwmSourceState>>,
     pending_transfers: Arc<Mutex<PendingTransfers>>,
+    read_asked: Ping,
 }
 
 impl Drop for XwmDndSource {
@@ -791,34 +766,28 @@ impl Source for XwmDndSource {
         if let Some(conn) = self.conn.upgrade() {
             trace!("XDND Transfer from xwayland -> wayland");
 
-            if let Some(timestamp) = state.last_timestamp {
-                let _wait = ServerWait::begin();
-                let Ok(Some(atom)) = atom_from_mime(mime_type, &conn, &self.atoms) else {
-                    warn!("Unable to determine atom for mime_type ({})", mime_type);
-                    return;
-                };
+            let _wait = ServerWait::begin();
+            let Ok(Some(atom)) = atom_from_mime(mime_type, &conn, &self.atoms) else {
+                warn!("Unable to determine atom for mime_type ({})", mime_type);
+                return;
+            };
 
-                self.pending_transfers
-                    .lock()
-                    .unwrap()
-                    .insert(*self.target, (self.target.clone(), fd));
+            let asked = read_window(&conn, self.root).and_then(|window| {
+                let mut pending = self.pending_transfers.lock().unwrap();
+                state.unasked.retain(|(waiting, _)| pending.contains_key(waiting));
+                state.unasked.push((*window, atom));
+                pending.insert(*window, (window, fd));
+                drop(pending);
+                self.read_asked.ping();
 
-                if let Err(err) = conn.convert_selection(
-                    *self.target,
-                    self.atoms.XdndSelection,
-                    atom,
-                    self.atoms._WL_SELECTION,
-                    timestamp,
-                ) {
-                    warn!("Failed to request selection for Dnd drop: {:?}", err);
-                    self.pending_transfers.lock().unwrap().remove(&self.target);
-                    return;
+                if state.last_timestamp.is_some() && !state.drop_awaited() {
+                    state.ask(&conn, &self.atoms)?;
                 }
-            } else {
-                state.wayland = WlState::GotFd(mime_type.to_string(), fd);
+                Ok(conn.flush()?)
+            });
+            if let Err(err) = asked {
+                warn!("Failed to request selection for Dnd drop: {:?}", err);
             }
-
-            let _ = conn.flush();
         }
     }
 
