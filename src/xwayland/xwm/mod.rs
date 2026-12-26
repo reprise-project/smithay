@@ -1467,6 +1467,8 @@ impl X11Wm {
         self.conn
             .change_window_attributes(self.screen.root, &ChangeWindowAttributesAux::new().cursor(cursor))?;
         let _ = self.conn.free_cursor(cursor);
+        // Else the new cursor shows only after the next request that is flushed.
+        self.conn.flush()?;
         Ok(())
     }
 
