@@ -46,7 +46,7 @@ use crate::{
         X11Surface, XWaylandClientData, XwmHandler,
         xwm::{
             Atoms, OwnedX11Window, ServerWait, XwmId, atom_from_mime, mime_from_atom,
-            selection::{PendingTransfers, XWmSelection, read_window},
+            selection::{DROP_DEADLINE, PENDING_DEADLINE, PendingTransfers, XWmSelection, read_window},
         },
     },
 };
@@ -164,7 +164,10 @@ impl XWmDnd {
     {
         let xwm = data.xwm_state(id);
 
-        xwm.dnd.selection.owner = event.owner;
+        let before = std::mem::replace(&mut xwm.dnd.selection.owner, event.owner);
+        if event.owner == x11rb::NONE {
+            (xwm.dnd.selection.pending_transfers.lock().unwrap()).owner_gone(before);
+        }
         if xwm.dnd.selection.owner == *xwm.dnd.selection.window {
             xwm.dnd.selection.timestamp = event.timestamp;
             return Ok(());
@@ -194,7 +197,9 @@ impl XWmDnd {
                 debug!("Dropping stale Xwm drag");
 
                 let active_drag = xwm.dnd.active_drag.take().unwrap();
-                active_drag.state.lock().unwrap().x11 = X11State::Finished;
+                let mut state = active_drag.state.lock().unwrap();
+                state.x11 = X11State::Finished;
+                state.end_unasked(&xwm.dnd.selection.pending_transfers);
                 xwm.dnd.xdnd_active.store(false, Ordering::Release);
             }
         }
@@ -585,7 +590,7 @@ impl XWmDnd {
 
             if matches!(&state.wayland, &WlState::Dropped) {
                 state.wayland = WlState::Finished;
-                self.selection.pending_transfers.lock().unwrap().clear();
+                state.end_unasked(&self.selection.pending_transfers);
             }
             if matches!(&state.wayland, &WlState::Cancelled | &WlState::Finished) {
                 std::mem::drop(state);
@@ -617,7 +622,7 @@ impl XWmDnd {
             let atoms = &self.selection.atoms;
 
             if matches!(&state.wayland, &WlState::Cancelled | &WlState::Finished) {
-                self.selection.pending_transfers.lock().unwrap().clear();
+                state.end_unasked(&self.selection.pending_transfers);
 
                 let data = [*drag.target, 0, 0, 0, 0];
                 conn.send_event(
@@ -722,6 +727,14 @@ impl XwmSourceState {
         }
         Ok(())
     }
+
+    /// Ends the reads that wait for a timestamp, as none comes any more.
+    fn end_unasked(&mut self, reads: &Mutex<PendingTransfers>) {
+        let mut reads = reads.lock().unwrap();
+        for (window, _) in self.unasked.drain(..) {
+            reads.remove(&window);
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -801,12 +814,16 @@ impl Source for XwmDndSource {
                 return;
             };
 
+            let wait = match state.wayland {
+                WlState::Dropped => DROP_DEADLINE,
+                _ => PENDING_DEADLINE,
+            };
             let asked = read_window(&conn, self.root).and_then(|window| {
                 let id = *window;
                 let mut pending = self.pending_transfers.lock().unwrap();
                 state.unasked.retain(|(waiting, _)| pending.contains_key(waiting));
                 state.unasked.push((id, atom));
-                pending.insert(id, (window, fd));
+                pending.insert(id, (window, fd), self.owner, wait);
                 drop(pending);
                 self.read_asked.ping();
 
