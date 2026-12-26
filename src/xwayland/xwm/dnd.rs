@@ -62,6 +62,8 @@ pub struct XWmDnd {
     pub active_offer: Option<XwmActiveOffer>,
     pub active_drag: Option<XwmActiveDrag>,
     pub xdnd_active: Arc<AtomicBool>,
+    /// Replaced each time an X11 client takes or loses XdndSelection.
+    ownership: Arc<()>,
     /// Starts the deadline of the reads that a drag asked for.
     read_asked: Ping,
 }
@@ -89,6 +91,7 @@ impl XWmDnd {
             active_offer: None,
             active_drag: None,
             xdnd_active: Arc::new(AtomicBool::new(false)),
+            ownership: Arc::default(),
             read_asked,
         })
     }
@@ -196,6 +199,7 @@ impl XWmDnd {
             }
         }
 
+        xwm.dnd.ownership = Arc::default();
         if event.owner == x11rb::NONE {
             trace!("XDND selection went away");
             xwm.dnd.active_drag.take();
@@ -298,6 +302,8 @@ impl XWmDnd {
             conn: Arc::downgrade(&xwm.conn),
             root: xwm.screen.root,
             atoms: xwm.atoms,
+            owner: xwm.dnd.selection.owner,
+            ownership: Arc::downgrade(&xwm.dnd.ownership),
             target: window.clone(),
             state: state.clone(),
             pending_transfers: xwm.dnd.selection.pending_transfers.clone(),
@@ -733,6 +739,9 @@ pub struct XwmDndSource {
     root: X11Window,
     atoms: Atoms,
 
+    owner: X11Window,
+    /// Gone once XdndSelection is taken again, which `owner` can do too, for its next drag.
+    ownership: Weak<()>,
     target: OwnedX11Window,
 
     state: Arc<Mutex<XwmSourceState>>,
@@ -771,6 +780,9 @@ impl Source for XwmDndSource {
     }
 
     fn send(&self, mime_type: &str, fd: OwnedFd) {
+        if self.ownership.strong_count() == 0 {
+            return;
+        }
         let mut state = self.state.lock().unwrap();
         if !state.metadata.mime_types.iter().any(|m| m == mime_type) {
             return;
@@ -790,15 +802,21 @@ impl Source for XwmDndSource {
             };
 
             let asked = read_window(&conn, self.root).and_then(|window| {
+                let id = *window;
                 let mut pending = self.pending_transfers.lock().unwrap();
                 state.unasked.retain(|(waiting, _)| pending.contains_key(waiting));
-                state.unasked.push((*window, atom));
-                pending.insert(*window, (window, fd));
+                state.unasked.push((id, atom));
+                pending.insert(id, (window, fd));
                 drop(pending);
                 self.read_asked.ping();
 
                 if state.last_timestamp.is_some() && !state.drop_awaited() {
                     state.ask(&conn, &self.atoms)?;
+                    // Another owner whose event is still on the way answers with its own drag.
+                    let owner = conn.get_selection_owner(self.atoms.XdndSelection)?.reply()?.owner;
+                    if owner != self.owner {
+                        self.pending_transfers.lock().unwrap().remove(&id);
+                    }
                 }
                 Ok(conn.flush()?)
             });
