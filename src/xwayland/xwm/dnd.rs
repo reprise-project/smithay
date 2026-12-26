@@ -129,6 +129,12 @@ impl XWmDnd {
                 res = true;
             }
         }
+        if let Some(offer) = self.active_offer.take_if(|offer| {
+            let state = offer.state.lock().unwrap();
+            state.target == *window || state.proxy == Some(*window)
+        }) {
+            offer.cancel_dropped();
+        }
         res
     }
 
@@ -161,11 +167,17 @@ impl XWmDnd {
             return Ok(());
         }
 
-        if xwm.dnd.active_offer.is_some() {
-            // rough X11 client tries to take over the selection, take it back.
-            xwm.conn
-                .set_selection_owner(*xwm.dnd.selection.window, xwm.atoms.XdndSelection, CURRENT_TIME)?;
-            return Ok(());
+        if let Some(offer) = xwm.dnd.active_offer.take() {
+            if !offer.cancel_dropped() {
+                // rough X11 client tries to take over the selection, take it back.
+                xwm.dnd.active_offer = Some(offer);
+                xwm.conn.set_selection_owner(
+                    *xwm.dnd.selection.window,
+                    xwm.atoms.XdndSelection,
+                    CURRENT_TIME,
+                )?;
+                return Ok(());
+            }
         }
 
         if let Some(active_drag) = xwm.dnd.active_drag.as_ref() {
@@ -617,6 +629,11 @@ impl XWmDnd {
             }
 
             state.x11 = X11State::Dropped;
+            // The source outlives the drop until its target finishes, which it may never do.
+            if state.mapped {
+                conn.unmap_window(*drag.target)?;
+                state.mapped = false;
+            }
             state.ask(conn, atoms)?;
             conn.flush()?;
         }
@@ -873,6 +890,18 @@ struct XwmOfferState {
 pub struct XwmActiveOffer {
     state: Arc<Mutex<XwmOfferState>>,
     source: Arc<dyn Source>,
+}
+
+impl XwmActiveOffer {
+    /// Cancels the source if the drop is done, as no XdndFinished comes any more. False while the
+    /// drag runs and can still go to another window.
+    fn cancel_dropped(&self) -> bool {
+        let dropped = self.state.lock().unwrap().dropped;
+        if dropped {
+            self.source.cancel();
+        }
+        dropped
+    }
 }
 
 impl fmt::Debug for XwmActiveOffer {
