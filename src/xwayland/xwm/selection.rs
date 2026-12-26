@@ -50,20 +50,31 @@ pub struct XWmSelection {
 
 /// The longest a read waits for the selection owner's answer.
 pub const PENDING_DEADLINE: Duration = Duration::from_secs(10);
-/// The most reads a selection keeps waiting on its owner; a new one ends the oldest.
+/// The same for a read asked after a drop, as some owners make the file only then. GTK 3 waits as
+/// long for a drop to end.
+pub const DROP_DEADLINE: Duration = Duration::from_secs(5 * 60);
+/// The most reads a selection keeps waiting on its owner; a new one ends the one nearest its
+/// deadline.
 pub const PENDING_MAX: usize = 256;
 
 /// The reads of a selection asked of its X11 owner and not answered yet, by the window the answer
 /// comes to.
 pub type PendingTransfers = Pending<(OwnedX11Window, OwnedFd)>;
 
-/// Reads waiting on a selection owner, each for at most [`PENDING_DEADLINE`] and at most
-/// [`PENDING_MAX`] at once. Dropping one closes its window and the reader's pipe.
+/// Reads waiting on a selection owner, each until its deadline and at most [`PENDING_MAX`] at once.
+/// Dropping one closes its window and the reader's pipe.
 #[derive(Debug)]
 pub struct Pending<T> {
-    reads: HashMap<X11Window, (T, Instant)>,
+    reads: HashMap<X11Window, Waiting<T>>,
     /// A timer will call [`Pending::expire`].
     armed: bool,
+}
+
+#[derive(Debug)]
+struct Waiting<T> {
+    read: T,
+    owner: X11Window,
+    until: Instant,
 }
 
 impl<T> Default for Pending<T> {
@@ -76,25 +87,28 @@ impl<T> Default for Pending<T> {
 }
 
 impl<T> Pending<T> {
-    pub fn insert(&mut self, window: X11Window, read: T) {
-        self.insert_at(window, read, Instant::now());
+    /// `wait` is at least [`PENDING_DEADLINE`], as the timer looks no sooner.
+    pub fn insert(&mut self, window: X11Window, read: T, owner: X11Window, wait: Duration) {
+        self.insert_at(window, read, owner, wait, Instant::now());
     }
 
-    fn insert_at(&mut self, window: X11Window, read: T, now: Instant) {
+    fn insert_at(&mut self, window: X11Window, read: T, owner: X11Window, wait: Duration, now: Instant) {
         self.expire(now);
         while self.reads.len() >= PENDING_MAX && !self.reads.contains_key(&window) {
-            let oldest = self
-                .reads
-                .iter()
-                .min_by_key(|(_, (_, since))| *since)
-                .map(|(w, _)| *w);
-            self.reads.remove(&oldest.unwrap());
+            let next = self.reads.iter().min_by_key(|(_, r)| r.until).map(|(w, _)| *w);
+            self.reads.remove(&next.unwrap());
         }
-        self.reads.insert(window, (read, now));
+        let until = now + wait;
+        self.reads.insert(window, Waiting { read, owner, until });
     }
 
     pub fn remove(&mut self, window: &X11Window) -> Option<T> {
-        self.reads.remove(window).map(|(read, _)| read)
+        self.reads.remove(window).map(|r| r.read)
+    }
+
+    /// Ends the reads asked of `owner`, which answers none any more.
+    pub fn owner_gone(&mut self, owner: X11Window) {
+        self.reads.retain(|_, r| r.owner != owner);
     }
 
     pub fn contains_key(&self, window: &X11Window) -> bool {
@@ -105,14 +119,12 @@ impl<T> Pending<T> {
         self.reads.clear();
     }
 
-    /// Drops the reads past their deadline at `now`. The next deadline, if any read is left.
+    /// Drops the reads past their deadline at `now`. When to look again, if any read is left: a
+    /// read that joins meanwhile can end before those here.
     pub fn expire(&mut self, now: Instant) -> Option<Instant> {
-        self.reads
-            .retain(|_, (_, since)| now.saturating_duration_since(*since) < PENDING_DEADLINE);
-        self.reads
-            .values()
-            .map(|(_, since)| *since + PENDING_DEADLINE)
-            .min()
+        self.reads.retain(|_, r| now < r.until);
+        let next = self.reads.values().map(|r| r.until).min()?;
+        Some(next.min(now + PENDING_DEADLINE))
     }
 
     /// Whether the caller must start a timer for [`Pending::expire`]: reads wait and none runs.
@@ -540,6 +552,7 @@ mod tests {
 
     #[test]
     fn a_silent_x11_owner_keeps_at_most_256_transfers() {
+        const OWNER: X11Window = 1000;
         let start = Instant::now();
         let mut pending = Pending::default();
         let mut readers = HashMap::new();
@@ -550,7 +563,7 @@ mod tests {
                 OwnedFd::from(writer)
             });
             let at = start + Duration::from_millis(window.into());
-            pending.insert_at(window, writer, at);
+            pending.insert_at(window, writer, OWNER, PENDING_DEADLINE, at);
         }
         assert_eq!(pending.reads.len(), PENDING_MAX);
         assert!(!pending.contains_key(&43) && pending.contains_key(&44) && pending.contains_key(&299));
@@ -570,7 +583,23 @@ mod tests {
         assert!(pending.reads.is_empty());
         assert_eq!(readers.get_mut(&299).unwrap().read_to_end(&mut read).unwrap(), 0);
         pending.disarm();
-        pending.insert(7, None);
+        pending.insert(7, None, OWNER, PENDING_DEADLINE);
         assert!(pending.arm(), "a read after the timer stopped starts another");
+        pending.clear();
+
+        let (long, short) = (0, 1);
+        pending.insert_at(long, None, OWNER, DROP_DEADLINE, start);
+        assert_eq!(pending.expire(start), Some(start + PENDING_DEADLINE));
+        let joined = start + PENDING_DEADLINE / 2;
+        pending.insert_at(short, None, OWNER + 1, PENDING_DEADLINE, joined);
+        assert_eq!(pending.expire(joined), Some(joined + PENDING_DEADLINE));
+        pending.expire(joined + PENDING_DEADLINE);
+        assert!(pending.contains_key(&long) && !pending.contains_key(&short));
+        pending.owner_gone(OWNER + 1);
+        assert!(pending.contains_key(&long), "another owner went");
+        let last = start + DROP_DEADLINE - Duration::from_secs(1);
+        assert_eq!(pending.expire(last), Some(start + DROP_DEADLINE));
+        pending.owner_gone(OWNER);
+        assert!(pending.reads.is_empty());
     }
 }

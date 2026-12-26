@@ -1556,7 +1556,7 @@ impl X11Wm {
         )?;
 
         let reads = &selection.pending_transfers;
-        reads.lock().unwrap().insert(*window, (window, fd));
+        (reads.lock().unwrap()).insert(*window, (window, fd), selection.owner, PENDING_DEADLINE);
         self.loop_ops.arm(reads);
         // After the insert, so a read it evicted sends its DestroyWindow too.
         self.conn.flush()?;
