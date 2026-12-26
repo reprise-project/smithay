@@ -809,6 +809,14 @@ impl LoopOps {
         });
         Self { remove, expire }
     }
+
+    /// Starts the timer of the unanswered `reads` unless it runs.
+    fn arm(&self, reads: &Arc<Mutex<PendingTransfers>>) {
+        let mut pending = reads.lock().unwrap();
+        if pending.arm() && !(self.expire)(Arc::downgrade(reads)) {
+            pending.disarm();
+        }
+    }
 }
 
 /// Edge values for resizing
@@ -1154,7 +1162,16 @@ impl X11Wm {
 
         let clipboard = XWmSelection::new(&conn, &screen, &atoms, atoms.CLIPBOARD)?;
         let primary = XWmSelection::new(&conn, &screen, &atoms, atoms.PRIMARY)?;
-        let dnd = XWmDnd::new(&conn, &screen, &atoms)?;
+        let (drag_read, drag_reads) = ping::make_ping()?;
+        handle
+            .insert_source(drag_reads, move |_, _, data| {
+                if id.is_alive() {
+                    let xwm = data.xwm_state(id);
+                    xwm.loop_ops.arm(&xwm.dnd.selection.pending_transfers);
+                }
+            })
+            .map_err(|err| err.error)?;
+        let dnd = XWmDnd::new(&conn, &screen, &atoms, drag_read)?;
         let wm_window = OwnedX11Window::new(win, &conn);
 
         let focus_release = FocusReleaseHandle::register(Arc::downgrade(&conn), &handle)?;
@@ -1529,38 +1546,18 @@ impl X11Wm {
             warn!(?err, "Failed to restrict wl file descriptor");
         }
 
-        let incoming_window = self.conn.generate_id()?;
-        self.conn.create_window(
-            self.screen.root_depth,
-            incoming_window,
-            self.screen.root,
-            0,
-            0,
-            1,
-            1,
-            0,
-            WindowClass::INPUT_OUTPUT,
-            self.screen.root_visual,
-            &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE),
-        )?;
+        let window = read_window(&self.conn, self.screen.root)?;
         self.conn.convert_selection(
-            incoming_window,
+            *window,
             selection.atom,
             atom,
             self.atoms._WL_SELECTION,
             x11rb::CURRENT_TIME,
         )?;
 
-        {
-            let mut pending = selection.pending_transfers.lock().unwrap();
-            pending.insert(
-                incoming_window,
-                (OwnedX11Window::new(incoming_window, &self.conn), fd),
-            );
-            if pending.arm() && !(self.loop_ops.expire)(Arc::downgrade(&selection.pending_transfers)) {
-                pending.disarm();
-            }
-        }
+        let reads = &selection.pending_transfers;
+        reads.lock().unwrap().insert(*window, (window, fd));
+        self.loop_ops.arm(reads);
         // After the insert, so a read it evicted sends its DestroyWindow too.
         self.conn.flush()?;
         Ok(())
