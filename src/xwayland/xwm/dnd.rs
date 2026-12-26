@@ -182,7 +182,7 @@ impl XWmDnd {
 
         if let Some(active_drag) = xwm.dnd.active_drag.as_ref() {
             if active_drag.owner == xwm.dnd.selection.owner
-                && active_drag.state.lock().unwrap().x11 != X11State::Finished
+                && matches!(active_drag.state.lock().unwrap().wayland, WlState::Active)
             {
                 warn!("Got another selection notify for an already active grab. Ignoring...");
                 return Ok(());
