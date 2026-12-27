@@ -1512,7 +1512,7 @@ impl X11Wm {
 
     /// Notify Xwayland of a new selection.
     ///
-    /// `mime_types` being `None` indicate there is no active selection anymore.
+    /// `mime_types` being `None` or empty indicate there is no active selection anymore.
     pub fn new_selection(
         &mut self,
         selection: SelectionTarget,
@@ -1523,14 +1523,17 @@ impl X11Wm {
             SelectionTarget::Primary => &mut self.primary,
         };
 
-        if let Some(mime_types) = mime_types {
+        if let Some(mime_types) = mime_types.filter(|m| !m.is_empty()) {
             selection.mime_types = mime_types;
             self.conn
                 .set_selection_owner(*selection.window, selection.atom, x11rb::CURRENT_TIME)?;
-        } else if selection.owner == *selection.window {
+        } else {
+            // A claim that the server has not confirmed yet is given up as its event comes.
             selection.mime_types = Vec::new();
-            self.conn
-                .set_selection_owner(x11rb::NONE, selection.atom, selection.timestamp)?;
+            if selection.owner == *selection.window {
+                self.conn
+                    .set_selection_owner(x11rb::NONE, selection.atom, selection.timestamp)?;
+            }
         }
         // Unflushed, the CURRENT_TIME claim can reach the server after an X client's later take
         // and steal the selection back from it.
@@ -2222,6 +2225,9 @@ where
             selection.owner = n.owner;
             if selection.owner == *selection.window {
                 selection.timestamp = n.timestamp;
+                if selection.mime_types.is_empty() {
+                    conn.set_selection_owner(x11rb::NONE, selection.atom, n.timestamp)?;
+                }
                 return Ok(());
             }
 
