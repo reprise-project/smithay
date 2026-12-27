@@ -522,6 +522,14 @@ pub trait XwmHandler {
     fn unshade_request(&mut self, xwm: XwmId, window: X11Surface) {
         let _ = (xwm, window);
     }
+    /// Window requests to be left out of taskbars (see [`X11Surface::is_skip_taskbar`]).
+    fn skip_taskbar_request(&mut self, xwm: XwmId, window: X11Surface) {
+        let _ = (xwm, window);
+    }
+    /// Window requests to be shown in taskbars again.
+    fn unskip_taskbar_request(&mut self, xwm: XwmId, window: X11Surface) {
+        let _ = (xwm, window);
+    }
     /// Window indicates it requires the user's attention.
     fn demands_attention_request(&mut self, xwm: XwmId, window: X11Surface) {
         let _ = (xwm, window);
@@ -1053,7 +1061,8 @@ impl X11Wm {
         conn.set_selection_owner(win, atoms._NET_WM_CM_S0, x11rb::CURRENT_TIME)?;
         conn.composite_redirect_subwindows(screen.root, Redirect::MANUAL)?;
 
-        // Set some EWMH properties
+        // Set some EWMH properties. The list leaves out what Reprise does nothing with: BELOW, SHADED,
+        // SKIP_PAGER and SHOWING_DESKTOP. Wine waits for the answer to each state it asks for.
         let net_supported_base = [
             atoms._NET_WM_STATE,
             atoms._NET_WM_STATE_MAXIMIZED_HORZ,
@@ -1063,10 +1072,7 @@ impl X11Wm {
             atoms._NET_WM_STATE_MODAL,
             atoms._NET_WM_STATE_FOCUSED,
             atoms._NET_WM_STATE_ABOVE,
-            atoms._NET_WM_STATE_BELOW,
-            atoms._NET_WM_STATE_SHADED,
             atoms._NET_WM_STATE_SKIP_TASKBAR,
-            atoms._NET_WM_STATE_SKIP_PAGER,
             atoms._NET_WM_STATE_STICKY,
             atoms._NET_WM_STATE_DEMANDS_ATTENTION,
             atoms._NET_ACTIVE_WINDOW,
@@ -1074,7 +1080,6 @@ impl X11Wm {
             atoms._NET_WM_MOVERESIZE,
             atoms._NET_CLIENT_LIST,
             atoms._NET_CLIENT_LIST_STACKING,
-            atoms._NET_SHOWING_DESKTOP,
             atoms._NET_WM_OPAQUE_REGION,
             atoms._NET_WM_PING,
             atoms._NET_WM_USER_TIME,
@@ -2948,6 +2953,20 @@ where
                                 }
                                 _ => {}
                             },
+                            actions if actions.contains(&xwm.atoms._NET_WM_STATE_SKIP_TASKBAR) => {
+                                match data[0] {
+                                    0 => state.unskip_taskbar_request(xwm_id, surface),
+                                    1 => state.skip_taskbar_request(xwm_id, surface),
+                                    2 => {
+                                        if surface.is_skip_taskbar() {
+                                            state.unskip_taskbar_request(xwm_id, surface)
+                                        } else {
+                                            state.skip_taskbar_request(xwm_id, surface)
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
                             actions if actions.contains(&xwm.atoms._NET_WM_STATE_DEMANDS_ATTENTION) => {
                                 match data[0] {
                                     0 => state.undemands_attention_request(xwm_id, surface),
