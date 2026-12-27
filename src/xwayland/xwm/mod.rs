@@ -587,7 +587,8 @@ pub trait XwmHandler {
         let _ = (xwm, window);
     }
 
-    /// Window requests access to the given selection.
+    /// An X client asks for the content of the given selection. Every client that asks hears its
+    /// types.
     fn allow_selection_access(&mut self, xwm: XwmId, selection: SelectionTarget) -> bool {
         let _ = (xwm, selection);
         false
@@ -2388,11 +2389,15 @@ where
                 }
             };
 
+            // No content: a client that is refused these takes the selection for empty, and a
+            // clipboard manager then puts its last entry in its place.
+            let about = n.target == xwm.atoms.TARGETS || n.target == xwm.atoms.TIMESTAMP;
             // work around borrowing
             drop(_guard);
-            let allow_access = selection_type
-                .map(|type_| state.allow_selection_access(xwm_id, type_))
-                .unwrap_or(true);
+            let allow_access = about
+                || selection_type
+                    .map(|type_| state.allow_selection_access(xwm_id, type_))
+                    .unwrap_or(true);
 
             let xwm = state.xwm_state(xwm_id);
             let selection = match n.selection {
