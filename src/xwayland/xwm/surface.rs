@@ -1480,6 +1480,18 @@ impl X11Surface {
         Ok(())
     }
 
+    /// Sets the window as left out of taskbars or not.
+    ///
+    /// Allows the client to reflect this state in their UI.
+    pub fn set_skip_taskbar(&self, skip_taskbar: bool) -> Result<(), ConnectionError> {
+        if skip_taskbar {
+            self.change_net_state(&[self.atoms._NET_WM_STATE_SKIP_TASKBAR], &[])?;
+        } else {
+            self.change_net_state(&[], &[self.atoms._NET_WM_STATE_SKIP_TASKBAR])?;
+        }
+        Ok(())
+    }
+
     /// Sets the window's demands-attention state.
     ///
     /// A client might flash the client-side decorations when demanding attention.
