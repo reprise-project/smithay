@@ -587,10 +587,17 @@ pub trait XwmHandler {
         let _ = (xwm, window);
     }
 
-    /// An X client asks for the content of the given selection. Every client that asks hears its
-    /// types.
-    fn allow_selection_access(&mut self, xwm: XwmId, selection: SelectionTarget) -> bool {
-        let _ = (xwm, selection);
+    /// The X client that created `requestor` asks for the content of the given selection.
+    ///
+    /// Every client that asks hears its types. `requestor` is what the client says: it can name
+    /// any window.
+    fn allow_selection_access(
+        &mut self,
+        xwm: XwmId,
+        selection: SelectionTarget,
+        requestor: X11Window,
+    ) -> bool {
+        let _ = (xwm, selection, requestor);
         false
     }
 
@@ -1257,8 +1264,16 @@ impl X11Wm {
         if selection.owner == x11rb::NONE || selection.owner == *selection.window {
             return None;
         }
+        self.client_pid(selection.owner)
+    }
+
+    /// The pid, by the X-Resource extension, of the X client that created `window`. Blocks on a
+    /// round trip to the X server.
+    ///
+    /// `None` when the server can't tell, e.g. for a client connected over TCP.
+    pub fn client_pid(&self, window: X11Window) -> Option<u32> {
         let spec = ClientIdSpec {
-            client: selection.owner,
+            client: window,
             mask: ClientIdMask::LOCAL_CLIENT_PID,
         };
         let _wait = ServerWait::begin();
@@ -2396,7 +2411,7 @@ where
             drop(_guard);
             let allow_access = about
                 || selection_type
-                    .map(|type_| state.allow_selection_access(xwm_id, type_))
+                    .map(|type_| state.allow_selection_access(xwm_id, type_, n.requestor))
                     .unwrap_or(true);
 
             let xwm = state.xwm_state(xwm_id);
