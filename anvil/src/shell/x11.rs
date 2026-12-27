@@ -21,7 +21,7 @@ use smithay::{
     },
     xwayland::{
         X11Surface, X11Wm, XwmHandler,
-        xwm::{Reorder, ResizeEdge as X11ResizeEdge, XwmId},
+        xwm::{Reorder, ResizeEdge as X11ResizeEdge, X11Window, XwmId},
     },
 };
 use tracing::{error, trace};
@@ -256,7 +256,12 @@ impl<BackendData: Backend> XwmHandler for AnvilState<BackendData> {
         self.move_request_x11(&window)
     }
 
-    fn allow_selection_access(&mut self, xwm: XwmId, _selection: SelectionTarget) -> bool {
+    fn allow_selection_access(
+        &mut self,
+        xwm: XwmId,
+        _selection: SelectionTarget,
+        _requestor: X11Window,
+    ) -> bool {
         if let Some(keyboard) = self.seat.get_keyboard() {
             // check that an X11 window is focused
             if let Some(KeyboardFocusTarget::Window(w)) = keyboard.current_focus()
