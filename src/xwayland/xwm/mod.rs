@@ -1948,12 +1948,9 @@ where
                         .get_property(false, win, xwm.atoms._NET_WM_STATE, AtomEnum::ATOM, 0, 1024)?
                         .reply()
                     {
-                        if let Some(states) = reply.value32() {
-                            let mut state_lock = surface.state.lock().unwrap();
-                            for atom in states {
-                                state_lock.net_state.insert(atom);
-                            }
-                        }
+                        // Also an empty one replaces the states from before a withdrawal.
+                        surface.state.lock().unwrap().net_state =
+                            reply.value32().into_iter().flatten().collect();
                     }
 
                     // Read initial _NET_WM_DESKTOP set by the client before mapping.  The client
