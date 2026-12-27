@@ -400,6 +400,8 @@ impl<D: SeatHandler + 'static> KbdInternal<D> {
                         }
                         self.key_sources.remove(&keycode);
                         self.pressed_keys.remove(&keycode);
+                        // Also when the filter intercepts the release: no enter names a key that is up.
+                        self.forwarded_pressed_keys.remove(&keycode);
                         xkb::KeyDirection::Up
                     }
                     // not tracked as held: absorb
@@ -2474,6 +2476,24 @@ mod withhold_tests {
         kbd.withhold(&mut h, SERIAL_COUNTER.next_serial());
         kbd.restore(&mut h, SERIAL_COUNTER.next_serial());
         assert_eq!(bound_keys(&kbd), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn a_key_whose_release_was_intercepted_is_up_for_the_next_focus() {
+        let (mut h, kbd, log) = setup();
+        kbd.set_focus(&mut h, Some(target("a", &log)), SERIAL_COUNTER.next_serial());
+        press(&mut h, &kbd, ALT, KeyState::Pressed);
+        let serial = SERIAL_COUNTER.next_serial();
+        let (code, up) = (Keycode::new(ALT), KeyState::Released);
+        kbd.input(&mut h, code, up, serial, InputTime::now(), |_, _, _| {
+            FilterResult::Intercept(())
+        });
+        take(&log);
+        kbd.set_focus(&mut h, Some(target("b", &log)), SERIAL_COUNTER.next_serial());
+        assert_eq!(
+            take(&log),
+            ["a leave", "b enter 0", "b modifiers alt=false", "focus_changed b"]
+        );
     }
 
     #[test]
