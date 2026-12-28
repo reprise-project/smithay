@@ -460,6 +460,11 @@ impl backend::Event<LibinputInputBackend> for event::gesture::GestureHoldEndEven
 
 impl backend::GestureHoldEndEvent<LibinputInputBackend> for event::gesture::GestureHoldEndEvent {}
 
+/// Unique over the seat, where libinput's own slot numbers start again on each device.
+fn seat_slot(event: &impl event::touch::TouchEventSlot) -> backend::TouchSlot {
+    Some(event.seat_slot()).into()
+}
+
 impl backend::Event<LibinputInputBackend> for event::touch::TouchDownEvent {
     fn time(&self) -> InputTime {
         InputTime::from_micros(event::touch::TouchEventTrait::time_usec(self))
@@ -474,7 +479,7 @@ impl backend::TouchDownEvent<LibinputInputBackend> for event::touch::TouchDownEv
 
 impl backend::TouchEvent<LibinputInputBackend> for event::touch::TouchDownEvent {
     fn slot(&self) -> backend::TouchSlot {
-        event::touch::TouchEventSlot::slot(self).into()
+        seat_slot(self)
     }
 }
 
@@ -510,7 +515,7 @@ impl backend::TouchMotionEvent<LibinputInputBackend> for event::touch::TouchMoti
 
 impl backend::TouchEvent<LibinputInputBackend> for event::touch::TouchMotionEvent {
     fn slot(&self) -> backend::TouchSlot {
-        event::touch::TouchEventSlot::slot(self).into()
+        seat_slot(self)
     }
 }
 
@@ -546,7 +551,7 @@ impl backend::TouchUpEvent<LibinputInputBackend> for event::touch::TouchUpEvent 
 
 impl backend::TouchEvent<LibinputInputBackend> for event::touch::TouchUpEvent {
     fn slot(&self) -> backend::TouchSlot {
-        event::touch::TouchEventSlot::slot(self).into()
+        seat_slot(self)
     }
 }
 
@@ -564,7 +569,7 @@ impl backend::TouchCancelEvent<LibinputInputBackend> for event::touch::TouchCanc
 
 impl backend::TouchEvent<LibinputInputBackend> for event::touch::TouchCancelEvent {
     fn slot(&self) -> backend::TouchSlot {
-        event::touch::TouchEventSlot::slot(self).into()
+        seat_slot(self)
     }
 }
 
