@@ -751,6 +751,20 @@ impl EGLDisplay {
             format.code as u32 as i32,
         ]);
 
+        if self.extensions.has_import_dmabuf && is_yuv(format.code) {
+            let space = if is_hd(dmabuf.size()) {
+                ffi::egl::ITU_REC709_EXT
+            } else {
+                ffi::egl::ITU_REC601_EXT
+            };
+            out.extend([
+                ffi::egl::YUV_COLOR_SPACE_HINT_EXT as i32,
+                space as i32,
+                ffi::egl::SAMPLE_RANGE_HINT_EXT as i32,
+                ffi::egl::YUV_NARROW_RANGE_EXT as i32,
+            ]);
+        }
+
         let names = [
             [
                 ffi::egl::DMA_BUF_PLANE0_FD_EXT,
@@ -857,6 +871,58 @@ impl EGLDisplay {
         });
         Ok(reader)
     }
+}
+
+/// Whether video of this size is encoded with BT.709, as players assume where nothing says so. The
+/// width counts too: a film cut to its picture is 1280x534.
+fn is_hd(size: Size<i32, BufferCoords>) -> bool {
+    size.w >= 1280 || size.h >= 720
+}
+
+fn is_yuv(code: Fourcc) -> bool {
+    use Fourcc::*;
+    matches!(
+        code,
+        Nv12 | Nv15
+            | Nv16
+            | Nv21
+            | Nv24
+            | Nv42
+            | Nv61
+            | P010
+            | P012
+            | P016
+            | P210
+            | Yuv410
+            | Yuv411
+            | Yuv420
+            | Yuv420_8bit
+            | Yuv420_10bit
+            | Yuv422
+            | Yuv444
+            | Yvu410
+            | Yvu411
+            | Yvu420
+            | Yvu422
+            | Yvu444
+            | Yuyv
+            | Yvyu
+            | Uyvy
+            | Vyuy
+            | Ayuv
+            | Xyuv8888
+            | Vuy888
+            | Vuy101010
+            | Y210
+            | Y212
+            | Y216
+            | Y410
+            | Y412
+            | Y416
+            | Xvyu2101010
+            | Xvyu12_16161616
+            | Xvyu16161616
+    )
 }
 
 fn get_dmabuf_formats(

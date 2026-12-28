@@ -3931,3 +3931,90 @@ mod tex_program_tests {
         }
     }
 }
+
+#[cfg(all(test, feature = "backend_gbm"))]
+mod yuv_tests {
+    use super::*;
+    use crate::backend::{
+        allocator::dmabuf::DmabufFlags,
+        egl::{EGLContext, EGLDisplay},
+        renderer::{Bind, ExportMem, ImportDma, Offscreen},
+    };
+    use gbm::{BufferObjectFlags, Device, Format};
+    use std::{fs::File, sync::Arc};
+
+    // `yuv` as a client's video frame of this size, and the pixel it is drawn as. None where the
+    // node makes no linear buffer, as one without 3D.
+    fn drawn(
+        gbm: &Device<Arc<File>>,
+        renderer: &mut GlesRenderer,
+        (w, h): (u32, u32),
+        yuv: [u8; 3],
+    ) -> Option<[u8; 4]> {
+        let flags = BufferObjectFlags::LINEAR | BufferObjectFlags::RENDERING;
+        let mut bo = gbm
+            .create_buffer_object::<()>(w, h * 3 / 2, Format::R8, flags)
+            .ok()?;
+        let stride = bo
+            .map_mut(0, 0, w, h * 3 / 2, |map| {
+                let (stride, luma) = (map.stride() as usize, h as usize);
+                for (y, row) in map.buffer_mut().chunks_mut(stride).enumerate() {
+                    for (x, byte) in row.iter_mut().enumerate() {
+                        *byte = if y < luma { yuv[0] } else { yuv[1 + x % 2] };
+                    }
+                }
+            })
+            .map(|()| bo.stride())
+            .expect("a mapping");
+        let fd = Arc::new(bo.fd().unwrap());
+        let mut nv12 = Dmabuf::builder(
+            (w as i32, h as i32),
+            Fourcc::Nv12,
+            crate::backend::allocator::Modifier::Linear,
+            DmabufFlags::empty(),
+        );
+        nv12.add_plane(fd.clone(), 0, stride);
+        nv12.add_plane(fd, stride * h, stride);
+        let video = renderer
+            .import_dmabuf(&nv12.build().unwrap(), None)
+            .expect("an NV12 import");
+
+        let full = Rectangle::from_size((4, 4).into());
+        let mut out: GlesTexture = renderer.create_buffer(Fourcc::Abgr8888, (4, 4).into()).unwrap();
+        let mut target = renderer.bind(&mut out).unwrap();
+        let mut frame = renderer
+            .render(&mut target, (4, 4).into(), Transform::Normal)
+            .unwrap();
+        let src = Rectangle::from_size((w as f64, h as f64).into());
+        frame
+            .render_texture_from_to(&video, src, full, &[full], &[], Transform::Normal, 1.0, None, &[])
+            .unwrap();
+        frame.finish_unsynced().unwrap();
+        drop(target);
+        let mapping = renderer
+            .copy_texture(&out, Rectangle::from_size((4, 4).into()), Fourcc::Abgr8888)
+            .unwrap();
+        renderer.map_texture(&mapping).unwrap()[..4].try_into().ok()
+    }
+
+    #[test]
+    fn hd_video_is_converted_with_bt709_and_smaller_video_with_bt601() {
+        let Ok(node) = File::options().read(true).write(true).open("/dev/dri/renderD128") else {
+            warn!("no render node, skipping");
+            return;
+        };
+        let gbm = Device::new(Arc::new(node)).unwrap();
+        let display = unsafe { EGLDisplay::new(gbm.clone()) }.unwrap();
+        let context = EGLContext::new(&display).unwrap();
+        let mut renderer = unsafe { GlesRenderer::new(context) }.unwrap();
+        // Pure green in each encoding.
+        let (bt709, bt601) = ([173, 42, 26], [145, 54, 34]);
+        for (size, green) in [((1280, 720), bt709), ((1280, 534), bt709), ((640, 360), bt601)] {
+            let Some([r, g, b, _]) = drawn(&gbm, &mut renderer, size, green) else {
+                warn!("no linear buffer, skipping");
+                return;
+            };
+            assert!(r <= 2 && g >= 253 && b <= 2, "{size:?}: {:?}", (r, g, b));
+        }
+    }
+}
