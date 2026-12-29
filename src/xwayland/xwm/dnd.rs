@@ -51,8 +51,6 @@ use crate::{
     },
 };
 
-// TODO: We should have a central source for this
-const BTN_LEFT: u32 = 0x110;
 const DND_VERSION: u32 = 5;
 const MIN_DND_VERSION: u32 = 2;
 
@@ -223,8 +221,7 @@ impl XWmDnd {
                 seat.get_pointer().and_then(|ptr| {
                     ptr.with_grab(|serial, grab| (seat.clone(), serial, grab.start_data().clone()))
                         .filter(|(_, _, start_data)| {
-                            start_data.button == BTN_LEFT
-                                && start_data.focus.as_ref().is_some_and(|(f, _)| in_xwayland(f))
+                            start_data.focus.as_ref().is_some_and(|(f, _)| in_xwayland(f))
                         })
                 })
             })
