@@ -255,6 +255,7 @@ impl<D: TabletSeatHandler + 'static> TabletToolHandle<D> {
                 tracing::warn!(
                     "proximity_in was called, but the tool is already in proximity with a tablet."
                 );
+                drop(inner);
                 handle.proximity_out_impl(
                     data,
                     &ProximityOutEvent {
@@ -263,6 +264,7 @@ impl<D: TabletSeatHandler + 'static> TabletToolHandle<D> {
                     },
                     grab,
                 );
+                inner = handle.inner.lock().unwrap();
             }
 
             inner.tablet = Some(tablet);
