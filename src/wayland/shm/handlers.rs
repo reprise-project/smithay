@@ -9,7 +9,7 @@ use super::{
     pool::{Pool, ResizeError},
 };
 
-use std::{num::NonZeroUsize, os::unix::io::AsRawFd, sync::Arc};
+use std::{ffi::CString, num::NonZeroUsize, os::unix::io::AsRawFd, sync::Arc};
 use wayland_server::{
     DataInit, Dispatch, DisplayHandle, New, Resource, WEnum,
     backend::ClientId,
@@ -50,11 +50,11 @@ where
 {
     fn request(
         &self,
-        _state: &mut D,
-        _client: &wayland_server::Client,
+        state: &mut D,
+        client: &wayland_server::Client,
         shm: &WlShm,
         request: wl_shm::Request,
-        _dh: &DisplayHandle,
+        dh: &DisplayHandle,
         data_init: &mut DataInit<'_, D>,
     ) {
         use wl_shm::{Error, Request};
@@ -81,12 +81,36 @@ where
             }
         };
 
-        data_init.init(
-            pool,
-            ShmPoolUserData {
-                inner: Arc::new(mmap_pool),
-            },
-        );
+        let inner = Arc::new(mmap_pool);
+        data_init.init(pool, ShmPoolUserData { inner: inner.clone() });
+        end_if_exceeded(state, dh, client, &inner, true);
+    }
+}
+
+/// Ends `client` when it holds too much with `pool`, which is `new` or has grown.
+fn end_if_exceeded<D: ShmHandler>(
+    state: &D,
+    dh: &DisplayHandle,
+    client: &wayland_server::Client,
+    pool: &Arc<Pool>,
+    new: bool,
+) {
+    let exceeds = |pools| state.pools_exceed(pools);
+    let Some(held) = state.shm_state().exceeded(client.id(), pool, new, exceeds) else {
+        return;
+    };
+    // wayland-server has no type for wl_display, whose errors any request may get.
+    let backend = dh.backend_handle();
+    let mut display = None;
+    let _ = backend.with_all_objects_for(client.id(), |id| {
+        if id.interface().name == "wl_display" {
+            display = Some(id);
+        }
+    });
+    if let Some(display) = display {
+        const NO_MEMORY: u32 = 2;
+        let message = format!("{} live shm pools hold {} MB", held.count, held.bytes >> 20);
+        backend.post_error(display, NO_MEMORY, CString::new(message).unwrap());
     }
 }
 
@@ -101,10 +125,10 @@ where
     fn request(
         &self,
         state: &mut D,
-        _client: &wayland_server::Client,
+        client: &wayland_server::Client,
         pool: &WlShmPool,
         request: wl_shm_pool::Request,
-        _dh: &DisplayHandle,
+        dh: &DisplayHandle,
         data_init: &mut DataInit<'_, D>,
     ) {
         use self::wl_shm_pool::Request;
@@ -198,7 +222,9 @@ where
                             pool.post_error(wl_shm::Error::InvalidFd, "mremap failed");
                         }
                     }
+                    return;
                 }
+                end_if_exceeded(state, dh, client, arc_pool, false);
             }
 
             Request::Destroy => {}

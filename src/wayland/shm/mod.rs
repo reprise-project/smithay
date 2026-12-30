@@ -97,14 +97,14 @@
 
 use std::{
     any::Any,
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     os::unix::io::BorrowedFd,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
 };
 
 use wayland_server::{
     Dispatch, DisplayHandle, GlobalDispatch, Resource, WEnum,
-    backend::GlobalId,
+    backend::{ClientId, GlobalId},
     protocol::{
         wl_buffer,
         wl_shm::{self, WlShm},
@@ -130,6 +130,27 @@ use super::buffer::BufferHandler;
 pub struct ShmState {
     formats: HashSet<wl_shm::Format>,
     shm: GlobalId,
+    pools: Mutex<HashMap<ClientId, ClientPools>>,
+}
+
+/// The pools of one client that live, by a buffer alone too.
+#[derive(Debug, Default)]
+struct ClientPools {
+    live: Vec<Weak<Pool>>,
+    /// Memory that `live` held when last added up, and the whole size of each pool made or grown
+    /// since.
+    bytes: u64,
+    /// Length of `live` at which the dead ones go.
+    next: usize,
+}
+
+/// See [`ShmHandler::pools_exceed`]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeldPools {
+    /// Number of pools, each with an open file
+    pub count: usize,
+    /// Memory behind them
+    pub bytes: u64,
 }
 
 impl ShmState {
@@ -158,7 +179,50 @@ impl ShmState {
 
         let shm = display.create_global::<D, WlShm, _>(2, GlobalData);
 
-        ShmState { formats, shm }
+        ShmState {
+            formats,
+            shm,
+            pools: Default::default(),
+        }
+    }
+
+    /// What `client` holds, when that `exceeds` the limit with `pool`, which is new or has grown.
+    fn exceeded(
+        &self,
+        client: ClientId,
+        pool: &Arc<Pool>,
+        new: bool,
+        exceeds: impl Fn(HeldPools) -> bool,
+    ) -> Option<HeldPools> {
+        let mut clients = self.pools.lock().unwrap();
+        if !clients.contains_key(&client) {
+            clients.retain(|_, pools| pools.live.iter().any(|pool| pool.strong_count() > 0));
+        }
+        let pools = clients.entry(client).or_default();
+        if new {
+            pools.live.push(Arc::downgrade(pool));
+        }
+        pools.bytes += pool.size() as u64;
+        let at_most = HeldPools {
+            count: pools.live.len(),
+            bytes: pools.bytes,
+        };
+        if pools.live.len() < pools.next && !exceeds(at_most) {
+            return None;
+        }
+
+        pools.live.retain(|pool| pool.strong_count() > 0);
+        pools.next = pools.live.len() * 2 + 16;
+        // A client may map far more than it fills. st_blocks counts units of 512 bytes.
+        pools.bytes = (pools.live.iter().filter_map(Weak::upgrade))
+            .filter_map(|pool| rustix::fs::fstat(pool.fd()).ok())
+            .map(|file| file.st_blocks as u64 * 512)
+            .sum();
+        let held = HeldPools {
+            count: pools.live.len(),
+            bytes: pools.bytes,
+        };
+        exceeds(held).then_some(held)
     }
 
     /// Returns the id of the [`WlShm`] global.
@@ -186,6 +250,17 @@ impl ShmState {
 pub trait ShmHandler {
     /// Return the Shm global state
     fn shm_state(&self) -> &ShmState;
+
+    /// Whether a client that holds `pools` is to be ended with `wl_display.error.no_memory`.
+    ///
+    /// A pool lives until its last buffer is destroyed. The compositor maps its memory and holds
+    /// its file open for that long, so a client that forgets its buffers uses up both.
+    ///
+    /// Asked for each pool that a client makes or grows, first with a sum that may be too high.
+    fn pools_exceed(&self, pools: HeldPools) -> bool {
+        let _ = pools;
+        false
+    }
 }
 
 /// Error that can occur when accessing an SHM buffer
