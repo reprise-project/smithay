@@ -1620,6 +1620,18 @@ impl X11Wm {
         self.xsettings.update(&self.conn)
     }
 
+    /// Gives each keycode of `keys` its keysym in the server's own keyboard mapping, and returns once
+    /// the server has them. The next keymap that Xwayland gets from the seat takes them away.
+    pub fn map_keys(&self, keys: &[(u8, u32)]) -> Result<(), ReplyError> {
+        for &(code, sym) in keys {
+            // Of a single one the server makes a lowercase and an uppercase level.
+            self.conn
+                .change_keyboard_mapping(1, code, 2, &[sym, sym])?
+                .check()?;
+        }
+        Ok(())
+    }
+
     /// Gets the current primary output as advertised by xrandr
     pub fn get_randr_primary_output(&self) -> Result<Option<String>, ReplyError> {
         let current_primary = self

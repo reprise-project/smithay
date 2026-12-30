@@ -20,6 +20,19 @@ impl KeymapFileId {
     }
 }
 
+/// libxkbcommon 1.12 drops the compatibility entries that no key uses. Of a keymap without any,
+/// `xkbcomp` writes no compatibility map, and Xwayland then refuses it and reads the keys with its
+/// default keymap.
+fn with_compat_entry(mut keymap: String) -> String {
+    let end = (keymap.find("\nxkb_compat")).and_then(|at| Some(at + keymap[at..].find("\n};")?));
+    if let Some(end) = end.filter(|_| !keymap.contains("interpret ")) {
+        const ENTRY: &str =
+            "\n\tinterpret Any+AnyOf(all) {\n\t\taction= SetMods(modifiers=modMapMods,clearLocks);\n\t};";
+        keymap.insert_str(end, ENTRY);
+    }
+    keymap
+}
+
 /// Wraps an XKB keymap into a sealed file or stores as just a string for sending to WlKeyboard over an fd
 ///
 /// This is a reference-counted wrapper over the file.
@@ -37,7 +50,7 @@ impl KeymapFile {
     /// Turn the keymap into a string using KEYMAP_FORMAT_TEXT_V1, create a sealed file for it, and store the string
     pub fn new(keymap: &Keymap) -> Self {
         let name = c"smithay-keymap";
-        let keymap = keymap.get_as_string(KEYMAP_FORMAT_TEXT_V1);
+        let keymap = with_compat_entry(keymap.get_as_string(KEYMAP_FORMAT_TEXT_V1));
         let sealed = SealedFile::with_content(name, &CString::new(keymap.as_str()).unwrap());
 
         if let Err(err) = sealed.as_ref() {
@@ -122,5 +135,27 @@ mod tests {
         let keymap_file = KeymapFile::new(&keymap);
 
         assert_ne!(keymap_file.id().0, [0_u8; 16]);
+    }
+
+    #[test]
+    fn test_keymap_without_modifiers_keeps_a_compat_entry() {
+        let text = r#"xkb_keymap {
+            xkb_keycodes { <A> = 9; };
+            xkb_types { include "basic" };
+            xkb_compat { include "basic" };
+            xkb_symbols { key <A> { [ a ] }; };
+        };"#;
+        let compile = |text: &str| {
+            let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+            xkb::Keymap::new_from_string(
+                &context,
+                text.into(),
+                KEYMAP_FORMAT_TEXT_V1,
+                xkb::KEYMAP_COMPILE_NO_FLAGS,
+            )
+        };
+        let keymap_file = KeymapFile::new(&compile(text).unwrap());
+        assert_eq!(keymap_file.as_str().matches("interpret ").count(), 1);
+        assert!(compile(keymap_file.as_str()).is_some());
     }
 }
