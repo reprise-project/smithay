@@ -5,7 +5,7 @@ use crate::wayland::{
 };
 
 use super::{
-    BufferData, ShmHandler, ShmPoolUserData,
+    BufferData, HeldPools, ShmHandler, ShmPoolUserData,
     pool::{Pool, ResizeError},
 };
 
@@ -50,8 +50,8 @@ where
 {
     fn request(
         &self,
-        _state: &mut D,
-        _client: &wayland_server::Client,
+        state: &mut D,
+        client: &wayland_server::Client,
         shm: &WlShm,
         request: wl_shm::Request,
         _dh: &DisplayHandle,
@@ -81,12 +81,12 @@ where
             }
         };
 
-        data_init.init(
-            pool,
-            ShmPoolUserData {
-                inner: Arc::new(mmap_pool),
-            },
-        );
+        let inner = Arc::new(mmap_pool);
+        let grew = state.shm_state().add_pool(client.id(), &inner);
+        data_init.init(pool, ShmPoolUserData { inner });
+        if let Some(pools) = grew {
+            state.pools_grew(client, pools);
+        }
     }
 }
 
@@ -101,7 +101,7 @@ where
     fn request(
         &self,
         state: &mut D,
-        _client: &wayland_server::Client,
+        client: &wayland_server::Client,
         pool: &WlShmPool,
         request: wl_shm_pool::Request,
         _dh: &DisplayHandle,
@@ -187,6 +187,8 @@ where
                     pool.post_error(wl_shm::Error::InvalidFd, "invalid wl_shm_pool size");
                     return;
                 }
+
+                state.pools_grew(client, HeldPools::of(&[Arc::downgrade(arc_pool)]));
 
                 if let Err(err) = arc_pool.resize(NonZeroUsize::try_from(size as usize).unwrap()) {
                     match err {

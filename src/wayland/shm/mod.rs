@@ -97,14 +97,14 @@
 
 use std::{
     any::Any,
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     os::unix::io::BorrowedFd,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
 };
 
 use wayland_server::{
-    Dispatch, DisplayHandle, GlobalDispatch, Resource, WEnum,
-    backend::GlobalId,
+    Client, Dispatch, DisplayHandle, GlobalDispatch, Resource, WEnum,
+    backend::{ClientId, GlobalId},
     protocol::{
         wl_buffer,
         wl_shm::{self, WlShm},
@@ -130,6 +130,42 @@ use super::buffer::BufferHandler;
 pub struct ShmState {
     formats: HashSet<wl_shm::Format>,
     shm: GlobalId,
+    pools: Mutex<HashMap<ClientId, ClientPools>>,
+}
+
+/// The live pools of one client, buffers of destroyed pools included.
+#[derive(Debug, Default)]
+struct ClientPools {
+    live: Vec<Weak<Pool>>,
+    /// Length of `live` at which its memory is added up again.
+    next: usize,
+}
+
+/// See [`ShmHandler::pools_grew`]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeldPools {
+    /// Number of pools, each with an open file
+    pub count: usize,
+    /// Memory behind them. A file that backs several pools counts once, its holes not at all.
+    pub bytes: u64,
+}
+
+impl HeldPools {
+    fn of(pools: &[Weak<Pool>]) -> HeldPools {
+        let mut seen = HashSet::new();
+        let bytes = pools
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter_map(|pool| rustix::fs::fstat(pool.fd()).ok())
+            .filter(|file| seen.insert((file.st_dev, file.st_ino)))
+            // st_blocks counts units of 512 bytes, whatever the file system
+            .map(|file| file.st_blocks as u64 * 512)
+            .sum();
+        HeldPools {
+            count: pools.len(),
+            bytes,
+        }
+    }
 }
 
 impl ShmState {
@@ -158,7 +194,27 @@ impl ShmState {
 
         let shm = display.create_global::<D, WlShm, _>(2, GlobalData);
 
-        ShmState { formats, shm }
+        ShmState {
+            formats,
+            shm,
+            pools: Default::default(),
+        }
+    }
+
+    /// `Some` when `client` holds half as many pools again as at the last `Some`.
+    fn add_pool(&self, client: ClientId, pool: &Arc<Pool>) -> Option<HeldPools> {
+        let mut clients = self.pools.lock().unwrap();
+        if !clients.contains_key(&client) {
+            clients.retain(|_, pools| pools.live.iter().any(|pool| pool.strong_count() > 0));
+        }
+        let pools = clients.entry(client).or_default();
+        pools.live.push(Arc::downgrade(pool));
+        if pools.live.len() < pools.next {
+            return None;
+        }
+        pools.live.retain(|pool| pool.strong_count() > 0);
+        pools.next = (pools.live.len() * 3 / 2).max(32);
+        Some(HeldPools::of(&pools.live))
     }
 
     /// Returns the id of the [`WlShm`] global.
@@ -186,6 +242,15 @@ impl ShmState {
 pub trait ShmHandler {
     /// Return the Shm global state
     fn shm_state(&self) -> &ShmState;
+
+    /// The client holds half as many pools again as at the last call, or is about to grow one,
+    /// which `pools` then stands for alone.
+    ///
+    /// A pool lives until its last buffer is destroyed. The compositor maps its memory and holds
+    /// its file open for that long, so a client that forgets its buffers uses up both.
+    fn pools_grew(&mut self, client: &Client, pools: HeldPools) {
+        let _ = (client, pools);
+    }
 }
 
 /// Error that can occur when accessing an SHM buffer
