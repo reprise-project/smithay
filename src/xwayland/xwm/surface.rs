@@ -1700,7 +1700,7 @@ impl X11Surface {
         let conn = self.conn.upgrade().ok_or(ConnectionError::UnknownError)?;
         let (class, instance) = match WmClass::get(&*conn, self.window)?.reply_unchecked() {
             Ok(Some(wm_class)) => (
-                WINDOWS_1252.decode(wm_class.class()).0.to_string(),
+                WINDOWS_1252.decode(until_nul(wm_class.class())).0.to_string(),
                 WINDOWS_1252.decode(wm_class.instance()).0.to_string(),
             ),
             Ok(None) | Err(ConnectionError::ParseError(_)) => (Default::default(), Default::default()), // Getting the property failed
@@ -2022,10 +2022,11 @@ impl X11Surface {
             return Ok(None);
         };
         let bytes = bytes.collect::<Vec<u8>>();
+        let text = until_nul(&bytes);
 
         match reply.type_ {
-            x if x == AtomEnum::STRING.into() => Ok(Some(WINDOWS_1252.decode(&bytes).0.to_string())),
-            x if x == self.atoms.UTF8_STRING => Ok(String::from_utf8(bytes).ok()),
+            x if x == AtomEnum::STRING.into() => Ok(Some(WINDOWS_1252.decode(text).0.to_string())),
+            x if x == self.atoms.UTF8_STRING => Ok(std::str::from_utf8(text).ok().map(Into::into)),
             _ => Ok(None),
         }
     }
@@ -2205,6 +2206,11 @@ impl X11Surface {
             }
         }
     }
+}
+
+/// A property may count the nul at the end of a C string in, and a wayland string holds none.
+fn until_nul(text: &[u8]) -> &[u8] {
+    text.split(|&b| b == 0).next().unwrap_or_default()
 }
 
 fn add_xsync_value(value: Int64, amount: i64) -> Int64 {
