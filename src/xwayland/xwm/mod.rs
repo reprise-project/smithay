@@ -2339,11 +2339,12 @@ where
                                         _ => unreachable!(),
                                     };
                                     if let Some(transfer) = selection.incoming.get_mut(&incoming_window) {
+                                        let _wait = ServerWait::begin();
                                         match write_selection_callback(fd.as_fd(), conn, atoms, transfer) {
                                             Ok(IncomingAction::WaitForWritable) => {
                                                 return Ok(PostAction::Continue);
                                             }
-                                            Ok(IncomingAction::WaitForProperty) if !transfer.incr_done => {
+                                            Ok(IncomingAction::WaitForProperty) => {
                                                 return Ok(PostAction::Disable);
                                             }
                                             Ok(_) | Err(_) => {
@@ -2366,7 +2367,6 @@ where
                             window,
                             incr: false,
                             source_data: Vec::new(),
-                            incr_done: false,
                         };
                         selection.incoming.insert(incoming_window, transfer);
                         selection.incoming.get_mut(&incoming_window).unwrap()
@@ -2629,9 +2629,11 @@ where
                 } {
                     let transfer = selection.incoming.get_mut(&n.window).unwrap();
                     if transfer.incr {
+                        // The owner sends the next chunk as this one is deleted, so that waits for
+                        // `write_selection_callback`.
                         if let Some(prop) = conn
                             .get_property(
-                                true,
+                                false,
                                 *transfer.window,
                                 xwm.atoms._WL_SELECTION,
                                 AtomEnum::ANY,
@@ -2642,11 +2644,7 @@ where
                         {
                             if prop.value_len == 0 {
                                 debug!(?transfer, "Incr Transfer complete!");
-                                if transfer.source_data.is_empty() {
-                                    selection.incoming.remove(&n.window).unwrap().destroy(loop_handle);
-                                } else {
-                                    transfer.incr_done = true;
-                                }
+                                selection.incoming.remove(&n.window).unwrap().destroy(loop_handle);
                             } else {
                                 transfer.read_selection_prop(prop);
                                 if let Some(token) = transfer.token.as_ref() {
