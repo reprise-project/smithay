@@ -1327,6 +1327,10 @@ where
             user_data: self.user_data.clone(),
         };
         state.cursor_session_destroyed(session_ref);
+
+        // Its user data holds `inner`: left in here, neither is ever freed, nor a frame that goes
+        // after this. The handler comes first, as a session it drops still sends `stopped`.
+        self.inner.lock().unwrap().session_obj = None;
     }
 }
 
@@ -1486,12 +1490,51 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        CaptureRequest, ExtImageCopyCaptureFrameV1, ExtImageCopyCaptureSessionV1, FailureReason, FrameInner,
-        MAX_DAMAGE_RECTS, add_damage,
-    };
-    use crate::utils::{Buffer, Rectangle};
-    use wayland_server::{Display, Resource, backend::ObjectId};
+    use super::*;
+    use crate::utils::Buffer;
+    use std::os::unix::net::UnixStream;
+    use wayland_server::{Display, backend::ObjectId};
+
+    struct TestState(ImageCopyCaptureState);
+
+    impl ImageCopyCaptureHandler for TestState {
+        fn image_copy_capture_state(&mut self) -> &mut ImageCopyCaptureState {
+            &mut self.0
+        }
+        fn capture_constraints(&mut self, _: &ImageCaptureSource) -> Option<BufferConstraints> {
+            None
+        }
+        fn new_session(&mut self, _: Session) {}
+        fn frame(&mut self, _: &SessionRef, _: Frame) {}
+    }
+    crate::delegate_dispatch2!(TestState);
+
+    #[test]
+    fn a_cursor_session_is_freed_once_its_client_has_gone() {
+        let mut display = Display::new().unwrap();
+        let mut dh = display.handle();
+        let (server, peer) = UnixStream::pair().unwrap();
+        let client = dh.insert_client(server, Arc::new(())).unwrap();
+        let mut state = TestState(ImageCopyCaptureState::new::<TestState>(&dh));
+        let pointer = WlPointer::from_id(&dh, ObjectId::null()).unwrap();
+        let inner = CursorSessionInner::new(ImageCaptureSource::new(), pointer);
+        let inner = Arc::new(Mutex::new(inner));
+        let data = || CursorSessionData {
+            inner: inner.clone(),
+            user_data: Arc::new(UserDataMap::new()),
+        };
+        client
+            .create_resource::<ExtImageCopyCaptureCursorSessionV1, _, TestState>(&dh, 1, data())
+            .unwrap();
+        let session = client
+            .create_resource::<ExtImageCopyCaptureSessionV1, _, TestState>(&dh, 1, data())
+            .unwrap();
+        inner.lock().unwrap().session_obj = Some(session);
+        let left = Arc::downgrade(&inner);
+        drop((inner, peer));
+        display.dispatch_clients(&mut state).unwrap();
+        assert!(left.upgrade().is_none());
+    }
 
     /// An inert frame and its frame state; events sent to an inert object are dropped.
     fn frame(session_stopped: bool) -> (ExtImageCopyCaptureFrameV1, FrameInner) {
