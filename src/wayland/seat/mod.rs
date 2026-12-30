@@ -74,7 +74,7 @@ use std::{
     borrow::Cow,
     fmt,
     sync::{
-        Arc, Weak,
+        Arc, Mutex, Weak,
         atomic::{AtomicU32, Ordering},
     },
 };
@@ -313,6 +313,7 @@ where
                         arc: kbd_handle
                             .as_ref()
                             .map_or_else(Weak::new, |h| Arc::downgrade(&h.arc)),
+                        keymap: Mutex::new(None),
                     },
                 );
 

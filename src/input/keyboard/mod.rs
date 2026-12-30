@@ -497,8 +497,12 @@ pub(crate) struct KbdRc<D: SeatHandler> {
     #[cfg(feature = "wayland_frontend")]
     pub(crate) last_enter: Mutex<Option<Serial>>,
     pub(crate) span: tracing::Span,
+    /// The keymap the focused client reads its keys with.
     #[cfg(feature = "wayland_frontend")]
-    pub(crate) active_keymap: RwLock<KeymapFileId>,
+    pub(crate) active_keymap: RwLock<KeymapFile>,
+    /// The keymap of the last [`XkbConfig`], which no one-off keymap replaces.
+    #[cfg(feature = "wayland_frontend")]
+    pub(crate) layout_keymap: RwLock<KeymapFile>,
 }
 
 #[cfg(not(feature = "wayland_frontend"))]
@@ -876,8 +880,6 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
 
         #[cfg(feature = "wayland_frontend")]
         let keymap_file = KeymapFile::new(&xkb.keymap);
-        #[cfg(feature = "wayland_frontend")]
-        let active_keymap = keymap_file.id();
 
         drop(xkb);
         drop(_guard);
@@ -886,13 +888,15 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
                 internal: Mutex::new(internal),
                 grab: Mutex::new(None),
                 #[cfg(feature = "wayland_frontend")]
-                keymap: Mutex::new(keymap_file),
+                keymap: Mutex::new(keymap_file.clone()),
                 #[cfg(feature = "wayland_frontend")]
                 known_kbds: Mutex::new(Vec::new()),
                 #[cfg(feature = "wayland_frontend")]
                 last_enter: Mutex::new(None),
                 #[cfg(feature = "wayland_frontend")]
-                active_keymap: RwLock::new(active_keymap),
+                active_keymap: RwLock::new(keymap_file.clone()),
+                #[cfg(feature = "wayland_frontend")]
+                layout_keymap: RwLock::new(keymap_file),
                 span,
             }),
         })
@@ -913,7 +917,10 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
         self.send_keymap(data, focus, &keymap_file_lock, mods);
     }
 
-    /// Send a new wl_keyboard keymap, without updating the internal keymap.
+    /// Set the keymap that clients read keys with, without updating the internal keymap.
+    ///
+    /// The focus is sent it with the modifiers, any other client only before its next enter: a
+    /// keymap made for typing one text names the characters of that text.
     ///
     /// Returns `true` if the keymap changed from the previous keymap.
     #[cfg(feature = "wayland_frontend")]
@@ -925,36 +932,12 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
         keymap_file: &KeymapFile,
         mods: ModifiersState,
     ) -> bool {
-        use std::os::unix::io::AsFd;
-        use tracing::warn;
-        use wayland_server::{Resource, protocol::wl_keyboard::KeymapFormat};
-
         // Ignore request which do not change the keymap.
-        let new_id = keymap_file.id();
-        if new_id == *self.arc.active_keymap.read().unwrap() {
+        if keymap_file.id() == self.arc.active_keymap.read().unwrap().id() {
             return false;
         }
-        *self.arc.active_keymap.write().unwrap() = new_id;
+        *self.arc.active_keymap.write().unwrap() = keymap_file.clone();
 
-        // Update keymap for every wl_keyboard.
-        let known_kbds = &self.arc.known_kbds;
-        for kbd in &*known_kbds.lock().unwrap() {
-            let Ok(kbd) = kbd.upgrade() else {
-                continue;
-            };
-
-            let res = keymap_file.with_fd(kbd.version() >= 7, |fd, size| {
-                kbd.keymap(KeymapFormat::XkbV1, fd.as_fd(), size as u32)
-            });
-            if let Err(e) = res {
-                warn!(
-                    err = ?e,
-                    "Failed to send keymap to client"
-                );
-            }
-        }
-
-        // Send updated modifiers.
         let seat = self.get_seat(data);
         if let Some(focus) = focus {
             focus.modifiers(&seat, data, mods, SERIAL_COUNTER.next_serial());
@@ -1063,11 +1046,17 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
                 debug!("Loading keymap from XkbConfig failed");
                 Error::BadKeymap
             })?;
+        #[cfg(feature = "wayland_frontend")]
+        let keymap_file = {
+            let keymap_file = KeymapFile::new(&keymap);
+            *self.arc.layout_keymap.write().unwrap() = keymap_file.clone();
+            keymap_file
+        };
         self.update_xkb_state(
             data,
             keymap,
             #[cfg(feature = "wayland_frontend")]
-            None,
+            Some(keymap_file),
         );
         Ok(())
     }

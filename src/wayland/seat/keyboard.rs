@@ -1,4 +1,8 @@
-use std::{cell::RefCell, fmt, sync::Weak};
+use std::{
+    cell::RefCell,
+    fmt,
+    sync::{Mutex, Weak},
+};
 
 use tracing::{instrument, trace, warn};
 use wayland_server::{
@@ -15,7 +19,9 @@ use crate::{
     backend::input::{InputTime, KeyState, Keycode},
     input::{
         Seat, SeatHandler, WeakSeat,
-        keyboard::{KbdRc, KeyboardHandle, KeyboardTarget, KeysymHandle, ModifiersState},
+        keyboard::{
+            KbdRc, KeyboardHandle, KeyboardTarget, KeymapFile, KeymapFileId, KeysymHandle, ModifiersState,
+        },
     },
     utils::{HookId, Serial, iter::new_locked_obj_iter_from_vec},
     wayland::{
@@ -59,36 +65,30 @@ where
     pub(crate) fn new_kbd(&self, kbd: WlKeyboard) {
         trace!("Sending keymap to client");
 
-        // prepare a tempfile with the keymap, to send it to the client
-        let keymap_file = self.arc.keymap.lock().unwrap();
-        let ret = keymap_file.send(&kbd);
-
-        if let Err(e) = ret {
-            warn!(
-                err = ?e,
-                "Failed write keymap to client in a tempfile"
-            );
-            return;
-        };
-
         let guard = self.arc.internal.lock().unwrap();
+        let focus = (guard.focus.as_ref())
+            .filter(|(focused, _)| !guard.withheld && focused.same_client_as(&kbd.id()));
+        let keymap_file = match focus {
+            Some(_) => &self.arc.active_keymap,
+            None => &self.arc.layout_keymap,
+        };
+        send_changed_keymap::<D>(&kbd, &keymap_file.read().unwrap());
+
         if kbd.version() >= 4 {
             kbd.repeat_info(guard.advertised_repeat_rate(kbd.version()), guard.repeat_delay);
         }
-        if let Some((focused, serial)) = guard.focus.as_ref().filter(|_| !guard.withheld) {
-            if focused.same_client_as(&kbd.id()) {
-                let serialized = guard.mods_state.serialized;
-                let keys = serialize_pressed_keys(guard.focus_pressed_keys());
-                kbd.enter((*serial).into(), &focused.wl_surface().unwrap(), keys);
-                // Modifiers must be send after enter event.
-                kbd.modifiers(
-                    (*serial).into(),
-                    serialized.depressed,
-                    serialized.latched,
-                    serialized.locked,
-                    serialized.layout_effective,
-                );
-            }
+        if let Some((focused, serial)) = focus {
+            let serialized = guard.mods_state.serialized;
+            let keys = serialize_pressed_keys(guard.focus_pressed_keys());
+            kbd.enter((*serial).into(), &focused.wl_surface().unwrap(), keys);
+            // Modifiers must be send after enter event.
+            kbd.modifiers(
+                (*serial).into(),
+                serialized.depressed,
+                serialized.latched,
+                serialized.locked,
+                serialized.layout_effective,
+            );
         }
         self.arc.known_kbds.lock().unwrap().push(kbd.downgrade());
     }
@@ -109,6 +109,8 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
 /// User data for keyboard
 pub struct KeyboardUserData<D: SeatHandler> {
     pub(crate) arc: Weak<KbdRc<D>>,
+    /// The keymap it was sent last.
+    pub(crate) keymap: Mutex<Option<KeymapFileId>>,
 }
 
 impl<D: SeatHandler> fmt::Debug for KeyboardUserData<D> {
@@ -161,6 +163,21 @@ pub(crate) fn for_each_focused_kbds<D: SeatHandler + 'static>(
     }
 }
 
+/// Sends `kbd` the keymap unless it was the last one it got.
+fn send_changed_keymap<D: SeatHandler + 'static>(kbd: &WlKeyboard, keymap_file: &KeymapFile) {
+    let Some(data) = kbd.data::<KeyboardUserData<D>>() else {
+        return;
+    };
+    let mut last = data.keymap.lock().unwrap();
+    if *last == Some(keymap_file.id()) {
+        return;
+    }
+    match keymap_file.send(kbd) {
+        Ok(()) => *last = Some(keymap_file.id()),
+        Err(err) => warn!(?err, "Failed to send keymap to client"),
+    }
+}
+
 /// Serialize keycodes for the `WlKeyboard` interface
 pub fn serialize_pressed_keys(keys: impl Iterator<Item = Keycode>) -> Vec<u8> {
     keys.flat_map(|key| (key.raw() - 8).to_ne_bytes()).collect()
@@ -208,9 +225,11 @@ pub(crate) fn enter_internal<D: SeatHandler + 'static>(
     keys: impl Iterator<Item = Keycode>,
     serial: Serial,
 ) {
-    *seat.get_keyboard().unwrap().arc.last_enter.lock().unwrap() = Some(serial);
+    let keyboard = seat.get_keyboard().unwrap();
+    *keyboard.arc.last_enter.lock().unwrap() = Some(serial);
     let serialized_keys = serialize_pressed_keys(keys);
     for_each_focused_kbds(seat, surface, |kbd| {
+        send_changed_keymap::<D>(&kbd, &keyboard.arc.active_keymap.read().unwrap());
         kbd.enter(serial.into(), surface, serialized_keys.clone())
     });
 
@@ -329,7 +348,9 @@ impl<D: SeatHandler + 'static> KeyboardTarget<D> for WlSurface {
     }
 
     fn modifiers(&self, seat: &Seat<D>, _data: &mut D, modifiers: ModifiersState, serial: Serial) {
+        let keyboard = seat.get_keyboard().unwrap();
         for_each_focused_kbds(seat, self, |kbd| {
+            send_changed_keymap::<D>(&kbd, &keyboard.arc.active_keymap.read().unwrap());
             let modifiers = modifiers.serialized;
             kbd.modifiers(
                 serial.into(),
@@ -365,5 +386,153 @@ impl TryFrom<WlKeyState> for KeyState {
             WlKeyState::Released => Ok(KeyState::Released),
             x => Err(UnknownKeyState(x)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        input::{
+            SeatState,
+            keyboard::{Keysym, XkbConfig, xkb},
+        },
+        utils::SERIAL_COUNTER,
+        wayland::{
+            compositor::{CompositorClientState, CompositorHandler, CompositorState, SurfaceUserData},
+            pointer_constraints::PointerConstraintsHandler,
+        },
+    };
+    use std::{
+        io::{ErrorKind, Read},
+        os::unix::net::UnixStream,
+        sync::Arc,
+    };
+    use wayland_server::{Display, backend::ClientData};
+
+    impl ClientData for CompositorClientState {}
+
+    struct State {
+        compositor: CompositorState,
+        seats: SeatState<Self>,
+    }
+    impl CompositorHandler for State {
+        fn compositor_state(&mut self) -> &mut CompositorState {
+            &mut self.compositor
+        }
+        fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
+            client.get_data().unwrap()
+        }
+        fn commit(&mut self, _: &WlSurface) {}
+    }
+    impl SeatHandler for State {
+        type KeyboardFocus = WlSurface;
+        type PointerFocus = WlSurface;
+        type TouchFocus = WlSurface;
+        fn seat_state(&mut self) -> &mut SeatState<Self> {
+            &mut self.seats
+        }
+    }
+    impl PointerConstraintsHandler for State {}
+    crate::delegate_dispatch2!(State);
+
+    /// The events of `kbd` that wait on its client's socket, a keymap with its size.
+    fn heard(dh: &mut DisplayHandle, mut peer: &UnixStream, kbd: &WlKeyboard) -> Vec<(&'static str, u32)> {
+        const NAMES: [&str; 6] = ["keymap", "enter", "leave", "key", "modifiers", "repeat_info"];
+        dh.flush_clients().unwrap();
+        let mut bytes = Vec::new();
+        peer.set_nonblocking(true).unwrap();
+        let end = peer.read_to_end(&mut bytes).unwrap_err();
+        assert_eq!(end.kind(), ErrorKind::WouldBlock);
+        let words: Vec<u32> = (bytes.as_chunks::<4>().0.iter())
+            .map(|w| u32::from_ne_bytes(*w))
+            .collect();
+        let (mut events, mut at) = (Vec::new(), 0);
+        while at < words.len() {
+            let (opcode, len) = (words[at + 1] as usize & 0xffff, words[at + 1] as usize >> 18);
+            if words[at] == kbd.id().protocol_id() {
+                let size = if opcode == 0 { words[at + 3] } else { 0 };
+                events.push((NAMES[opcode], size));
+            }
+            at += len;
+        }
+        events
+    }
+
+    #[test]
+    fn only_the_focus_hears_a_changed_keymap_and_the_others_at_their_enter() {
+        let display = Display::<State>::new().unwrap();
+        let mut dh = display.handle();
+        let mut state = State {
+            compositor: CompositorState::new::<State>(&dh),
+            seats: SeatState::new(),
+        };
+        let mut seat = state.seats.new_seat("seat");
+        let handle = seat.add_keyboard(XkbConfig::default(), 600, 25).unwrap();
+        let connect = || {
+            let (server, peer) = UnixStream::pair().unwrap();
+            let data = Arc::new(CompositorClientState::default());
+            let client = display.handle().insert_client(server, data).unwrap();
+            let surface = SurfaceUserData::test_surface::<State>(&client, &dh);
+            (client, peer, surface)
+        };
+        let bind = |client: &Client| {
+            let data = KeyboardUserData {
+                arc: Arc::downgrade(&handle.arc),
+                keymap: Mutex::new(None),
+            };
+            let kbd = client
+                .create_resource::<WlKeyboard, _, State>(&display.handle(), 7, data)
+                .unwrap();
+            handle.new_kbd(kbd.clone());
+            kbd
+        };
+        let size = |keymap: &KeymapFile| {
+            let mut size = 0;
+            keymap.with_fd(true, |_, s| size = s as u32).unwrap();
+            size
+        };
+        let (a, a_peer, a_surface) = connect();
+        let (b, b_peer, b_surface) = connect();
+        let (a_kbd, b_kbd) = (bind(&a), bind(&b));
+        let us = size(&handle.keymap_file());
+        for (peer, kbd) in [(&a_peer, &a_kbd), (&b_peer, &b_kbd)] {
+            assert_eq!(heard(&mut dh, peer, kbd), [("keymap", us), ("repeat_info", 0)]);
+        }
+        handle.set_focus(&mut state, Some(a_surface), SERIAL_COUNTER.next_serial());
+        assert_eq!(heard(&mut dh, &a_peer, &a_kbd), [("enter", 0), ("modifiers", 0)]);
+
+        // Text typed through a keymap of its own.
+        handle.inject_text_keysyms(&mut state, &[Keysym::s, Keysym::_3], InputTime::now());
+        let events = heard(&mut dh, &a_peer, &a_kbd);
+        let (made, own) = (events[0], events[6]);
+        assert!(made.0 == "keymap" && made.1 != us, "{events:?}");
+        assert_eq!(own, ("keymap", us));
+        assert_eq!(heard(&mut dh, &b_peer, &b_kbd), []);
+
+        // A keymap that stays, as an on-screen keyboard's does.
+        let osk = KeymapFile::new(
+            &XkbConfig {
+                layout: "hu",
+                ..XkbConfig::default()
+            }
+            .compile_keymap(&xkb::Context::new(xkb::CONTEXT_NO_FLAGS))
+            .unwrap(),
+        );
+        handle
+            .set_keymap_from_keymap_file(&mut state, osk.clone())
+            .unwrap();
+        assert_eq!(
+            heard(&mut dh, &a_peer, &a_kbd),
+            [("keymap", size(&osk)), ("modifiers", 0)]
+        );
+        let b_late = bind(&b);
+        assert_eq!(
+            heard(&mut dh, &b_peer, &b_late),
+            [("keymap", us), ("repeat_info", 0)]
+        );
+        handle.set_focus(&mut state, Some(b_surface), SERIAL_COUNTER.next_serial());
+        let enter = [("keymap", size(&osk)), ("enter", 0), ("modifiers", 0)];
+        assert_eq!(heard(&mut dh, &b_peer, &b_late), enter);
     }
 }
