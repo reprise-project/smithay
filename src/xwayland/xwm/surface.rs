@@ -1574,12 +1574,6 @@ impl X11Surface {
             let new_props = Vec::from_iter(state.net_state.iter().copied());
 
             let conn = self.conn.upgrade().ok_or(ConnectionError::UnknownError)?;
-            conn.grab_server()?;
-            let _guard = scopeguard::guard((), |_| {
-                let _ = conn.ungrab_server();
-                let _ = conn.flush();
-            });
-
             conn.change_property32(
                 PropMode::REPLACE,
                 self.window,
@@ -1587,6 +1581,7 @@ impl X11Surface {
                 AtomEnum::ATOM,
                 &new_props,
             )?;
+            conn.flush()?;
         }
 
         Ok(())

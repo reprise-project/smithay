@@ -18,7 +18,8 @@ thread_local! {
 /// Such a wait has no limit, and an X client that keeps the server busy lasts it out: a
 /// compositor can time the work and end the server, which turns the pending replies into errors.
 /// The work covers [`X11Wm::start_wm`](super::X11Wm::start_wm), each X event with what
-/// [`XwmHandler`](super::XwmHandler) does for it, selection transfers, drags over X11 windows and
+/// [`XwmHandler`](super::XwmHandler) does for it, selection transfers, drags over X11 windows,
+/// [`X11Wm::set_input_focus`](super::X11Wm::set_input_focus) and
 /// [`X11Surface::get_client_pid`](super::X11Surface::get_client_pid).
 pub fn observe_server_waits(observer: Option<Rc<dyn Fn(bool)>>) {
     OBSERVER.set(observer);

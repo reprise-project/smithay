@@ -254,7 +254,12 @@ impl X11Backend {
         )?
         .into_window();
 
-        let source = X11Source::new(connection.clone(), close_window, atoms._SMITHAY_X11_BACKEND_CLOSE);
+        let source = X11Source::new(
+            connection.clone(),
+            close_window,
+            atoms._SMITHAY_X11_BACKEND_CLOSE,
+            None,
+        );
 
         let inner = X11Inner {
             connection: connection.clone(),
