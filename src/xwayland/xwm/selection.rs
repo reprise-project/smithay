@@ -146,7 +146,6 @@ pub struct IncomingTransfer {
 
     pub incr: bool,
     pub source_data: Vec<u8>,
-    pub incr_done: bool,
 }
 
 /// The window that the owner's answer to one read of a selection comes to.
@@ -175,7 +174,6 @@ impl fmt::Debug for IncomingTransfer {
             .field("window", &self.window)
             .field("incr", &self.incr)
             .field("source_data", &self.source_data)
-            .field("incr_done", &self.incr_done)
             .finish()
     }
 }
@@ -494,27 +492,21 @@ pub fn write_selection_callback(
     transfer: &mut IncomingTransfer,
 ) -> Result<IncomingAction, ReplyOrIdError> {
     match transfer.write_selection(fd) {
-        Ok(true) => {
-            if transfer.incr {
-                conn.delete_property(*transfer.window, atoms._WL_SELECTION)?;
-                Ok(IncomingAction::WaitForProperty)
-            } else {
-                debug!(?transfer, "Non-Incr Transfer complete!");
-                Ok(IncomingAction::Done)
-            }
-        }
-        Ok(false) => Ok(IncomingAction::WaitForWritable),
+        Ok(true) => {}
+        Ok(false) => return Ok(IncomingAction::WaitForWritable),
         Err(err) => {
             warn!(?err, "Transfer errored");
-            if transfer.incr {
-                // even if it failed, we still need to drain the incr transfer
-                conn.delete_property(*transfer.window, atoms._WL_SELECTION)?;
-                Ok(IncomingAction::WaitForProperty)
-            } else {
-                Ok(IncomingAction::Done)
-            }
+            transfer.source_data.clear();
         }
     }
+    if !transfer.incr {
+        debug!(?transfer, "Non-Incr Transfer complete!");
+        return Ok(IncomingAction::Done);
+    }
+    // Asks for the next chunk, after an error too: the owner sends them all before it is done.
+    conn.delete_property(*transfer.window, atoms._WL_SELECTION)?;
+    conn.flush()?;
+    Ok(IncomingAction::WaitForProperty)
 }
 
 pub fn send_selection_notify_resp(
