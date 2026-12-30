@@ -321,19 +321,15 @@ impl PrivateSurfaceData {
                 Some(client) => client,
                 None => return,
             };
-            // if we are not sync, add the transaction to the queue
+            // if we are not sync, hand the transaction to the queue
             let tx = std::mem::take(&mut my_data.pending_transaction);
-            let mut queue_guard = state.client_compositor_state(&client).queue.lock().unwrap();
-            let queue = queue_guard.get_or_insert_with(TransactionQueue::default);
-            queue.append(tx.finalize());
             // release the mutex, as applying the transaction will try to lock it
             std::mem::drop(my_data);
-            // trigger the queue
-            let transactions = queue.take_ready();
-            // release the queue lock
-            std::mem::drop(queue_guard);
-            // apply might call commit, which might call blocker_cleared, so we need to free the queue before applying
-            for transaction in transactions {
+            // apply might call commit, which might call blocker_cleared, so the queue must be free by then
+            let ready = (state.client_compositor_state(&client).queue.lock().unwrap())
+                .get_or_insert_with(TransactionQueue::default)
+                .push(tx.finalize());
+            if let Some(transaction) = ready {
                 transaction.apply(dh, state)
             }
         }

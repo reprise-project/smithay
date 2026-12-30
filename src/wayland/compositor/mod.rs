@@ -657,7 +657,9 @@ impl Default for CompositorClientState {
 impl CompositorClientState {
     /// To be called, when a previously added blocker (via [`add_blocker`])
     /// got `Released` or `Cancelled` from being `Pending` previously for any
-    /// surface belonging to this client.
+    /// surface belonging to this client, or when one of its surfaces was destroyed.
+    ///
+    /// This walks all commits of the client that wait, so call it once for several.
     pub fn blocker_cleared<D: CompositorHandler + 'static>(&self, state: &mut D, dh: &DisplayHandle) {
         let transactions = if let Some(queue) = self.queue.lock().unwrap().as_mut() {
             queue.take_ready()

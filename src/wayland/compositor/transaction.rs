@@ -44,7 +44,7 @@ use std::{
     sync::{Arc, Mutex, atomic::AtomicBool},
 };
 
-use wayland_server::{DisplayHandle, Resource, Weak, protocol::wl_surface::WlSurface};
+use wayland_server::{DisplayHandle, Resource, Weak, backend::ObjectId, protocol::wl_surface::WlSurface};
 
 use crate::utils::Serial;
 
@@ -281,71 +281,233 @@ impl Transaction {
 #[derive(Debug, Default)]
 pub(crate) struct TransactionQueue {
     transactions: Vec<Transaction>,
-    // we keep the hashset around to reuse allocations
-    seen_surfaces: HashSet<u32>,
+    // the surfaces of `transactions` that lived when these joined
+    waiting: HashSet<ObjectId>,
 }
 
 impl TransactionQueue {
-    pub(crate) fn append(&mut self, t: Transaction) {
+    /// Returns `t` when it can be applied at once, `None` when it is cancelled or joins the queue.
+    pub(crate) fn push(&mut self, t: Transaction) -> Option<Transaction> {
+        let state = t.state();
+        if state == BlockerState::Cancelled {
+            return None;
+        }
+        // a surface that already waits is a dependency on the earlier transaction
+        let live = || {
+            t.surfaces
+                .iter()
+                .filter(|(s, _)| s.is_alive())
+                .map(|(s, _)| s.id())
+        };
+        if state == BlockerState::Released && !live().any(|id| self.waiting.contains(&id)) {
+            return Some(t);
+        }
+        self.waiting.extend(live());
         self.transactions.push(t);
+        None
     }
 
     pub(crate) fn take_ready(&mut self) -> Vec<Transaction> {
-        // FIXME: Get rid of this allocation here
-        let mut ready_transactions = Vec::new();
-        // this is a very non-optimized implementation
-        // we just iterate over the queue of transactions, keeping track of which
-        // surface we have seen as they encode transaction dependencies
-        self.seen_surfaces.clear();
-        // manually iterate as we're going to modify the Vec while iterating on it
-        let mut i = 0;
-        // the loop will terminate, as at every iteration either i is incremented by 1
-        // or the length of self.transactions is reduced by 1.
-        while i < self.transactions.len() {
-            let mut skip = false;
-            // does the transaction have any active blocker?
-            match self.transactions[i].state() {
-                BlockerState::Cancelled => {
-                    // this transaction is cancelled, remove it without further processing
-                    self.transactions.remove(i);
-                    continue;
-                }
-                BlockerState::Pending => {
-                    skip = true;
-                }
-                BlockerState::Released => {}
-            }
-            // if not, does this transaction depend on any previous transaction?
-            if !skip {
-                for (s, _) in &self.transactions[i].surfaces {
-                    // TODO: is this alive check still needed?
-                    if !s.is_alive() {
-                        continue;
-                    }
-                    if self.seen_surfaces.contains(&s.id().protocol_id()) {
-                        skip = true;
-                        break;
-                    }
-                }
-            }
+        self.waiting.clear();
+        let transactions = std::mem::take(&mut self.transactions);
+        transactions.into_iter().filter_map(|t| self.push(t)).collect()
+    }
+}
 
-            if skip {
-                // this transaction is not yet ready and should be skipped, add its surfaces to our
-                // seen list
-                for (s, _) in &self.transactions[i].surfaces {
-                    // TODO: is this alive check still needed?
-                    if !s.is_alive() {
-                        continue;
-                    }
-                    self.seen_surfaces.insert(s.id().protocol_id());
-                }
-                i += 1;
-            } else {
-                // this transaction is to be applied, yay!
-                ready_transactions.push(self.transactions.remove(i));
+#[cfg(test)]
+mod tests {
+    use std::{io::Write, os::unix::net::UnixStream};
+
+    use wayland_server::{Client, Display, backend::ClientData};
+
+    use super::*;
+    use crate::wayland::compositor::{
+        CompositorClientState, CompositorState, SurfaceAttributes, SurfaceUserData, add_blocker,
+        handlers::SubsurfaceState, with_states,
+    };
+
+    #[derive(Default)]
+    struct TestClientData {
+        compositor: CompositorClientState,
+    }
+
+    impl ClientData for TestClientData {}
+
+    struct TestState {
+        compositor: CompositorState,
+        // each applied surface, with the number its commit had
+        applied: Vec<(WlSurface, i32)>,
+    }
+
+    impl CompositorHandler for TestState {
+        fn compositor_state(&mut self) -> &mut CompositorState {
+            &mut self.compositor
+        }
+        fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
+            &client.get_data::<TestClientData>().unwrap().compositor
+        }
+        fn commit(&mut self, surface: &WlSurface) {
+            let number = with_states(surface, |s| {
+                s.cached_state.get::<SurfaceAttributes>().current().buffer_scale
+            });
+            self.applied.push((surface.clone(), number));
+        }
+    }
+
+    crate::delegate_dispatch2!(TestState);
+
+    struct Setup {
+        display: Display<TestState>,
+        state: TestState,
+        client: Client,
+        peer: UnixStream,
+    }
+
+    impl Setup {
+        fn new() -> Self {
+            let display = Display::<TestState>::new().unwrap();
+            let (server, peer) = UnixStream::pair().unwrap();
+            let client = (display.handle())
+                .insert_client(server, Arc::new(TestClientData::default()))
+                .unwrap();
+            let state = TestState {
+                compositor: CompositorState::new::<TestState>(&display.handle()),
+                applied: Vec::new(),
+            };
+            Setup {
+                display,
+                state,
+                client,
+                peer,
             }
         }
 
-        ready_transactions
+        fn surface(&self) -> WlSurface {
+            SurfaceUserData::test_surface::<TestState>(&self.client, &self.display.handle())
+        }
+
+        fn synced_child(&self, parent: &WlSurface) -> WlSurface {
+            let child = self.surface();
+            PrivateSurfaceData::set_parent(&child, parent).unwrap();
+            set_sync(&child, true);
+            child
+        }
+
+        fn commit(&mut self, surface: &WlSurface, number: i32) {
+            with_states(surface, |s| {
+                s.cached_state.get::<SurfaceAttributes>().pending().buffer_scale = number;
+            });
+            PrivateSurfaceData::commit(surface, &self.display.handle(), &mut self.state);
+        }
+
+        fn commit_held(&mut self, surface: &WlSurface, number: i32) -> Barrier {
+            let barrier = Barrier::new(false);
+            add_blocker(surface, barrier.clone());
+            self.commit(surface, number);
+            barrier
+        }
+
+        fn clear(&mut self, barrier: &Barrier) {
+            barrier.signal();
+            self.walk();
+        }
+
+        fn walk(&mut self) {
+            let client = self.client.clone();
+            (self.state.client_compositor_state(&client))
+                .blocker_cleared(&mut self.state, &self.display.handle());
+        }
+
+        fn destroy(&mut self, surface: &WlSurface) {
+            // wl_surface.destroy, opcode 0, 8 bytes
+            let request = [surface.id().protocol_id(), 8 << 16].map(u32::to_ne_bytes);
+            self.peer.write_all(&request.concat()).unwrap();
+            self.display.dispatch_clients(&mut self.state).unwrap();
+        }
+
+        fn applied(&mut self) -> Vec<(WlSurface, i32)> {
+            std::mem::take(&mut self.state.applied)
+        }
+    }
+
+    fn set_sync(surface: &WlSurface, sync: bool) {
+        with_states(surface, |s| {
+            let sub = s.data_map.get_or_insert_threadsafe(|| SubsurfaceState {
+                sync: AtomicBool::new(sync),
+            });
+            sub.sync.store(sync, std::sync::atomic::Ordering::Release);
+        });
+    }
+
+    #[test]
+    fn commits_of_one_surface_apply_in_their_order() {
+        let mut t = Setup::new();
+        let (a, b) = (t.surface(), t.surface());
+        let first = t.commit_held(&a, 1);
+        t.commit(&a, 2);
+        let second = t.commit_held(&a, 3);
+        t.commit(&a, 4);
+        t.commit(&b, 5);
+        assert_eq!(t.applied(), [(b, 5)]);
+        t.clear(&second);
+        assert_eq!(t.applied(), []);
+        let third = t.commit_held(&a, 6);
+        t.clear(&first);
+        assert_eq!(t.applied(), [1, 2, 3, 4].map(|n| (a.clone(), n)));
+        t.commit(&a, 7);
+        assert_eq!(t.applied(), []);
+        t.clear(&third);
+        t.commit(&a, 8);
+        assert_eq!(t.applied(), [6, 7, 8].map(|n| (a.clone(), n)));
+    }
+
+    #[test]
+    fn a_parent_and_its_synced_child_apply_together() {
+        let mut t = Setup::new();
+        let parent = t.surface();
+        let child = t.synced_child(&parent);
+        let held = t.commit_held(&child, 1);
+        t.commit(&parent, 1);
+        t.commit(&parent, 2);
+        set_sync(&child, false);
+        t.commit(&child, 3);
+        assert_eq!(t.applied(), []);
+        t.clear(&held);
+        // the parent's second commit takes the child along again
+        let order = [(&child, 1), (&parent, 1), (&child, 1), (&parent, 2), (&child, 3)];
+        assert_eq!(t.applied(), order.map(|(s, n)| (s.clone(), n)));
+    }
+
+    #[test]
+    fn a_dead_surface_holds_nothing_back() {
+        let mut t = Setup::new();
+        let (stuck, parent) = (t.surface(), t.surface());
+        let child = t.synced_child(&stuck);
+        t.commit_held(&stuck, 1);
+        PrivateSurfaceData::unset_parent(&child);
+        PrivateSurfaceData::set_parent(&child, &parent).unwrap();
+        t.commit(&parent, 2);
+        t.destroy(&child);
+        let next = t.surface();
+        assert_eq!(next.id().protocol_id(), child.id().protocol_id());
+        t.commit(&next, 3);
+        // the dead surface still waits, the one with its number does not
+        assert_eq!(t.applied(), [(next, 3)]);
+        t.walk();
+        assert_eq!(t.applied(), [(parent, 2)]);
+    }
+
+    #[test]
+    fn waiting_commits_go_with_their_client() {
+        let mut t = Setup::new();
+        let (a, b) = (t.surface(), t.surface());
+        let (first, never) = (t.commit_held(&a, 1), t.commit_held(&b, 1));
+        t.commit(&a, 2);
+        first.signal();
+        t.peer.shutdown(std::net::Shutdown::Both).unwrap();
+        t.display.dispatch_clients(&mut t.state).unwrap();
+        t.walk();
+        assert_eq!(t.applied(), []);
+        assert_eq!(Arc::strong_count(&never.0), 1, "its commit left the queue");
     }
 }
