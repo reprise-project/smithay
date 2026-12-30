@@ -139,7 +139,10 @@ use crate::{
         dnd::{DndFocus, DndGrabHandler},
     },
     output::Output,
-    utils::{Client, Logical, Point, Rectangle, Size, x11rb::X11Source},
+    utils::{
+        Client, Logical, Point, Rectangle, Size,
+        x11rb::{ServerGrabs, X11Source},
+    },
     wayland::{
         selection::{MAX_MIME_TYPE_LEN, MAX_MIME_TYPES, SelectionTarget},
         xwayland_shell::{self, XWaylandShellHandler},
@@ -186,11 +189,11 @@ use x11rb::{
         sync::{ConnectionExt as _, Counter},
         xfixes::ConnectionExt as _,
         xproto::{
-            AtomEnum, CONFIGURE_NOTIFY_EVENT, ChangeWindowAttributesAux, Colormap, ColormapAlloc,
-            ConfigWindow, ConfigureNotifyEvent, ConfigureWindowAux, ConnectionExt, CreateGCAux,
-            CreateWindowAux, CursorWrapper, EventMask, FontWrapper, GcontextWrapper, ImageFormat, InputFocus,
-            NotifyDetail, NotifyMode, PixmapWrapper, PropMode, Property, QueryExtensionReply, Screen,
-            StackMode, Visualid, WindowClass,
+            AtomEnum, CONFIGURE_NOTIFY_EVENT, ChangeWindowAttributesAux, ClientMessageEvent, Colormap,
+            ColormapAlloc, ConfigWindow, ConfigureNotifyEvent, ConfigureWindowAux, ConnectionExt,
+            CreateGCAux, CreateWindowAux, CursorWrapper, EventMask, FontWrapper, GcontextWrapper,
+            ImageFormat, InputFocus, NotifyDetail, NotifyMode, PixmapWrapper, PropMode, Property,
+            QueryExtensionReply, Screen, StackMode, Visualid, WindowClass,
         },
     },
     rust_connection::{ConnectionError, DefaultStream, RustConnection},
@@ -668,6 +671,7 @@ pub trait XwmHandler {
 pub struct X11Wm {
     id: XwmId,
     conn: Arc<RustConnection>,
+    grabs: Arc<ServerGrabs>,
     client_scale: Arc<AtomicF64>,
     screen: Screen,
     wm_window: OwnedX11Window,
@@ -1156,7 +1160,13 @@ impl X11Wm {
         let xsettings = XSettings::new(&conn, screen.root_depth, screen.root, &atoms)?;
         conn.flush()?;
 
-        let source = X11Source::new(Arc::clone(&conn), win, atoms._SMITHAY_CLOSE_CONNECTION);
+        let grabs = ServerGrabs::new(Arc::clone(&conn));
+        let source = X11Source::new(
+            Arc::clone(&conn),
+            win,
+            atoms._SMITHAY_CLOSE_CONNECTION,
+            Some(grabs.clone()),
+        );
 
         let client_data = client.get_data::<XWaylandClientData>().unwrap();
         let client_scale = client_data.compositor_state.clone_client_scale();
@@ -1194,6 +1204,7 @@ impl X11Wm {
         let wm = Self {
             id,
             conn,
+            grabs,
             client_scale,
             screen,
             atoms,
@@ -1220,7 +1231,9 @@ impl X11Wm {
 
         let event_handle = handle.downgrade();
         let dh = dh.clone();
+        let mut broken = false;
         handle.insert_source(source, move |event, _, data| match event {
+            calloop::channel::Event::Msg(_) if broken => {}
             calloop::channel::Event::Msg(event) => {
                 if let Some(event_handle) = event_handle.upgrade() {
                     let conn = Arc::clone(&data.xwm_state(id).conn);
@@ -1230,7 +1243,7 @@ impl X11Wm {
                     }
                     // Requests a handler queued must not wait in the buffer for the next flush:
                     // a stale one can reach the server after a newer client request.
-                    let _ = conn.flush();
+                    broken = conn.flush().is_err();
                 }
             }
             calloop::channel::Event::Closed => {
@@ -1298,6 +1311,43 @@ impl X11Wm {
         self.servertime_counter.is_some()
     }
 
+    /// Gives the X11 input focus to `window`, or to none, and names it as the active window
+    ///
+    /// A window that takes the focus only by itself is asked to, and nobody has it until then. A grab
+    /// of the server by this window manager holds back every other connection, but not this.
+    pub fn set_input_focus(&self, window: Option<&X11Surface>) -> Result<(), ConnectionError> {
+        let id = window.map_or(x11rb::NONE, |window| window.window_id());
+        let (sets, asks) = match window.map_or(WmInputModel::None, |window| window.input_model()) {
+            WmInputModel::None => (false, false),
+            WmInputModel::Passive => (true, false),
+            WmInputModel::LocallyActive => (true, true),
+            WmInputModel::GloballyActive => (false, true),
+        };
+        let to = if sets { id } else { x11rb::NONE };
+        self.conn
+            .set_input_focus(InputFocus::NONE, to, x11rb::CURRENT_TIME)?;
+        self.conn.change_property32(
+            PropMode::REPLACE,
+            self.screen.root,
+            self.atoms._NET_ACTIVE_WINDOW,
+            AtomEnum::WINDOW,
+            &[id],
+        )?;
+        if asks {
+            // Wine ignores CURRENT_TIME while another of its windows is in front.
+            let _wait = ServerWait::begin();
+            let now = match self.servertime_counter {
+                Some(counter) => self.conn.sync_query_counter(counter)?.reply_unchecked()?,
+                None => None,
+            };
+            let now = now.map_or(x11rb::CURRENT_TIME, |now| now.counter_value.lo);
+            let data = [self.atoms.WM_TAKE_FOCUS, now, 0, 0, 0];
+            let event = ClientMessageEvent::new(32, id, self.atoms.WM_PROTOCOLS, data);
+            self.conn.send_event(false, id, EventMask::NO_EVENT, event)?;
+        }
+        self.conn.flush()
+    }
+
     /// Raises a window in the internal X11 state
     ///
     /// Needs to be called to match raising of windows inside the compositor to keep the stacking order
@@ -1308,11 +1358,7 @@ impl X11Wm {
                 return Ok(());
             }
 
-            let _guard = scopeguard::guard((), |_| {
-                let _ = self.conn.ungrab_server();
-                let _ = self.conn.flush();
-            });
-            self.conn.grab_server()?;
+            let _grab = self.grabs.grab()?;
             self.conn.configure_window(
                 elem.mapped_window_id().unwrap_or_else(|| elem.window_id()),
                 &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
@@ -1335,11 +1381,7 @@ impl X11Wm {
         order: impl Iterator<Item = &'a W>,
         direction: StackingDirection,
     ) -> Result<(), ConnectionError> {
-        let _guard = scopeguard::guard((), |_| {
-            let _ = self.conn.ungrab_server();
-            let _ = self.conn.flush();
-        });
-        self.conn.grab_server()?;
+        let _grab = self.grabs.grab()?;
 
         let mut last_pos = None;
         let mut changed = false;
@@ -1916,11 +1958,7 @@ where
                         .border_pixel(0);
 
                     {
-                        let _guard = scopeguard::guard((), |_| {
-                            let _ = conn.ungrab_server();
-                        });
-
-                        conn.grab_server()?;
+                        let _grab = xwm.grabs.grab()?;
                         let cookie1 = conn.create_window(
                             geo.depth,
                             frame_win,
@@ -1939,7 +1977,7 @@ where
 
                         // Ignore all events caused by reparent_window(). All those events have the sequence number
                         // of the reparent_window() request, thus remember its sequence number. The
-                        // grab_server()/ungrab_server() is done so that the server does not handle other clients
+                        // server is grabbed so that it does not handle other clients
                         // in-between, which could cause other events to get the same sequence number.
                         xwm.sequences_to_ignore
                             .push(Reverse(cookie1.sequence_number() as u16));
@@ -2157,10 +2195,7 @@ where
                 xwm.client_list.retain(|w| *w != surface.window_id());
                 xwm.client_list_stacking.retain(|w| *w != surface.window_id());
                 {
-                    let _guard = scopeguard::guard((), |_| {
-                        let _ = conn.ungrab_server();
-                    });
-                    conn.grab_server()?;
+                    let _grab = xwm.grabs.grab()?;
                     conn.change_property32(
                         PropMode::REPLACE,
                         xwm.screen.root,
