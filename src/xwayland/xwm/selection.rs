@@ -489,14 +489,11 @@ pub enum IncomingAction {
 
 pub fn write_selection_callback(
     fd: BorrowedFd<'_>,
-    conn: &RustConnection,
-    atoms: &Atoms,
     transfer: &mut IncomingTransfer,
 ) -> Result<IncomingAction, ReplyOrIdError> {
     match transfer.write_selection(fd) {
         Ok(true) => {
             if transfer.incr {
-                conn.delete_property(*transfer.window, atoms._WL_SELECTION)?;
                 Ok(IncomingAction::WaitForProperty)
             } else {
                 debug!(?transfer, "Non-Incr Transfer complete!");
@@ -508,7 +505,7 @@ pub fn write_selection_callback(
             warn!(?err, "Transfer errored");
             if transfer.incr {
                 // even if it failed, we still need to drain the incr transfer
-                conn.delete_property(*transfer.window, atoms._WL_SELECTION)?;
+                transfer.source_data.clear();
                 Ok(IncomingAction::WaitForProperty)
             } else {
                 Ok(IncomingAction::Done)

@@ -2330,8 +2330,6 @@ where
                                         return Ok(PostAction::Remove);
                                     }
                                     let xwm = data.xwm_state(xwm_id);
-                                    let conn = &xwm.conn;
-                                    let atoms = &xwm.atoms;
                                     let selection = match atom {
                                         x if x == xwm.atoms.CLIPBOARD => &mut xwm.clipboard,
                                         x if x == xwm.atoms.PRIMARY => &mut xwm.primary,
@@ -2339,7 +2337,7 @@ where
                                         _ => unreachable!(),
                                     };
                                     if let Some(transfer) = selection.incoming.get_mut(&incoming_window) {
-                                        match write_selection_callback(fd.as_fd(), conn, atoms, transfer) {
+                                        match write_selection_callback(fd.as_fd(), transfer) {
                                             Ok(IncomingAction::WaitForWritable) => {
                                                 return Ok(PostAction::Continue);
                                             }
