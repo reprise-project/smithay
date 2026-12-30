@@ -4,7 +4,7 @@ use crate::{
     wayland::{
         compositor::{get_role, with_states},
         seat::WaylandFocus,
-        shell::xdg::{PopupCachedState, XDG_POPUP_ROLE, XdgPopupSurfaceData, XdgPopupSurfaceRoleAttributes},
+        shell::xdg::{PopupCachedState, XDG_POPUP_ROLE, XdgPopupSurfaceData},
     },
 };
 use std::sync::{Arc, Mutex};
@@ -238,7 +238,8 @@ pub fn find_popup_root_surface(popup: &PopupKind) -> Result<WlSurface, DeadResou
 /// Computes this popup's location relative to its toplevel wl_surface's geometry.
 ///
 /// This function will go up the parent stack and add up the relative locations. Useful for
-/// transitive children popups.
+/// transitive children popups. It stops at a popup without a parent, for which
+/// [`find_popup_root_surface`] returns an error.
 pub fn get_popup_toplevel_coords(popup: &PopupKind) -> Point<i32, Logical> {
     let mut parent = match popup.parent() {
         Some(parent) => parent,
@@ -256,18 +257,19 @@ pub fn get_popup_toplevel_coords(popup: &PopupKind) -> Point<i32, Logical> {
                 .map(|c| c.state.geometry.loc)
                 .unwrap_or_default()
         });
-        parent = with_states(&parent, |states| {
+        let next = with_states(&parent, |states| {
             states
                 .data_map
-                .get::<Mutex<XdgPopupSurfaceRoleAttributes>>()
+                .get::<XdgPopupSurfaceData>()
                 .unwrap()
                 .lock()
                 .unwrap()
                 .parent
-                .as_ref()
-                .cloned()
-                .unwrap()
+                .clone()
         });
+        // A destroyed xdg_popup leaves its role on the surface, but no parent.
+        let Some(next) = next else { break };
+        parent = next;
     }
 
     offset
