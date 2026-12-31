@@ -540,6 +540,23 @@ impl X11Surface {
         }
     }
 
+    /// Tells the client in a synthetic `ConfigureNotify` that its window is at (`x`, `y`), in X pixels.
+    ///
+    /// The window stays where it is, and so does [`X11Surface::last_configure`]. The event comes
+    /// after those of every configure sent before.
+    pub fn send_location(&self, x: i16, y: i16) -> Result<(), X11SurfaceError> {
+        let conn = self.conn.upgrade().ok_or(ConnectionError::UnknownError)?;
+        let client_scale = self
+            .client_scale
+            .as_ref()
+            .map(|s| s.load(Ordering::Acquire))
+            .unwrap_or(1.);
+        let mut rect = super::x_geometry(self.last_configure(), client_scale);
+        rect.loc = (x.into(), y.into()).into();
+        send_configure_notify(&conn, &self.window, rect, false)?;
+        Ok(())
+    }
+
     /// Configure the window, syncing with the client's repaint.
     ///
     /// Sends a `_NET_WM_SYNC_REQUEST` message to this window, and configures it, sending a
