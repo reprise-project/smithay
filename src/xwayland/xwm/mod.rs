@@ -1313,10 +1313,12 @@ impl X11Wm {
 
     /// Gives the X11 input focus to `window`, or to none, and names it as the active window
     ///
-    /// A window that takes the focus only by itself is asked to, and nobody has it until then. A grab
-    /// of the server by this window manager holds back every other connection, but not this.
+    /// A window that takes the focus only by itself is asked to, and nobody has it until then. With
+    /// none the window manager's own window is named: to Wine `NONE` is a focus change under way, of
+    /// which its programs hear nothing. A grab of the server by this window manager holds back every
+    /// other connection, but not this.
     pub fn set_input_focus(&self, window: Option<&X11Surface>) -> Result<(), ConnectionError> {
-        let id = window.map_or(x11rb::NONE, |window| window.window_id());
+        let id = window.map_or(*self.wm_window, |window| window.window_id());
         let (sets, asks) = match window.map_or(WmInputModel::None, |window| window.input_model()) {
             WmInputModel::None => (false, false),
             WmInputModel::Passive => (true, false),
@@ -2773,18 +2775,6 @@ where
                     state.property_notify(xwm_id, surface, property);
                 }
             }
-        }
-        Event::FocusIn(n)
-            if n.event == xwm.screen.root
-                && matches!(n.detail, NotifyDetail::NONE | NotifyDetail::POINTER_ROOT) =>
-        {
-            conn.change_property32(
-                PropMode::REPLACE,
-                xwm.screen.root,
-                xwm.atoms._NET_ACTIVE_WINDOW,
-                AtomEnum::WINDOW,
-                &[x11rb::NONE],
-            )?;
         }
         Event::FocusIn(n)
             if n.detail != NotifyDetail::POINTER
