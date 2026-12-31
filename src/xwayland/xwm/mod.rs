@@ -1278,14 +1278,25 @@ impl X11Wm {
     /// `None` while nobody or Xwm's selection window owns it, or when the server can't tell, e.g.
     /// for a client connected over TCP. Xwm's other windows give the compositor's own pid.
     pub fn selection_owner_pid(&self, selection: SelectionTarget) -> Option<u32> {
+        self.client_pid(self.selection_owner(selection)?)
+    }
+
+    /// The resource id base of the client whose window is named as the owner of `selection`, as of the
+    /// last XFixes event, without a round trip. The server gives the base of a client that left to the
+    /// next one that connects.
+    ///
+    /// `None` while nobody or Xwm's selection window owns `selection`.
+    pub fn selection_owner_client(&self, selection: SelectionTarget) -> Option<u32> {
+        let mask = self.conn.setup().resource_id_mask;
+        self.selection_owner(selection).map(|window| window & !mask)
+    }
+
+    fn selection_owner(&self, selection: SelectionTarget) -> Option<X11Window> {
         let selection = match selection {
             SelectionTarget::Clipboard => &self.clipboard,
             SelectionTarget::Primary => &self.primary,
         };
-        if selection.owner == x11rb::NONE || selection.owner == *selection.window {
-            return None;
-        }
-        self.client_pid(selection.owner)
+        Some(selection.owner).filter(|&owner| owner != x11rb::NONE && owner != *selection.window)
     }
 
     /// The pid, by the X-Resource extension, of the X client that created `window`. Blocks on a
