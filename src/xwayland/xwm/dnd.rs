@@ -355,34 +355,25 @@ impl XWmDnd {
             let mut offer_state = offer.state.lock().unwrap();
 
             if offer_state.target == data[0] {
-                let mut pos_update = false;
                 offer_state.client_accepts = (data[1] & 1) != 0;
 
                 if !offer_state.dropped {
-                    let old_action = offer_state.preferred_action;
-                    let new_action = DndAction::from_x(data[4], atoms);
-                    if offer_state.supported_actions.contains(&new_action) {
-                        offer_state.preferred_action = new_action;
-                    } else if offer_state.supported_actions.contains(&DndAction::Copy) {
-                        offer_state.preferred_action = DndAction::Copy;
-                    } else {
-                        offer_state.preferred_action = DndAction::None;
-                    }
-
+                    let answer = DndAction::from_x(data[4], atoms);
+                    offer_state.preferred_action = match offer_state.supported_actions.contains(&answer) {
+                        true => answer,
+                        false => asked_action(&offer_state.supported_actions),
+                    };
                     offer.source.choose_action(offer_state.preferred_action);
-                    if old_action != offer_state.preferred_action {
-                        pos_update = true;
-                    }
+                }
+
+                // Java answers a position once for each of its components that the drag leaves or enters.
+                if !std::mem::take(&mut offer_state.pos_pending) {
+                    return;
                 }
 
                 // TODO: rectangle in data[2] and data[3] for optimizations
 
-                offer_state.pos_pending = false;
-                if let Some(pos) = offer_state
-                    .pos_cached
-                    .take()
-                    .or(pos_update.then_some(offer_state.last_pos))
-                {
+                if let Some(pos) = offer_state.pos_cached.take() {
                     let location = xdnd_root_position(
                         window.last_configure().loc + pos.to_i32_round(),
                         client_scale.load(Ordering::Acquire),
@@ -393,7 +384,7 @@ impl XWmDnd {
                         0,
                         location,
                         CURRENT_TIME,
-                        offer_state.preferred_action.to_x(atoms),
+                        asked_action(&offer_state.supported_actions).to_x(atoms),
                     ];
 
                     if let Err(err) = self.selection.conn.send_event(
@@ -911,7 +902,6 @@ struct XwmOfferState {
     supported_actions: SmallVec<[DndAction; 3]>,
 
     pos_pending: bool,
-    last_pos: Point<f64, Logical>,
     pos_cached: Option<Point<f64, Logical>>,
 
     client_accepts: bool,
@@ -949,6 +939,15 @@ impl fmt::Debug for XwmActiveOffer {
 pub struct XwmOfferData<S: Source> {
     state: Arc<Mutex<XwmOfferState>>,
     source: Arc<S>,
+}
+
+/// The action of each XdndPosition of a source with `supported` ones. What the target answered to
+/// one never goes into the next: Java answers with its own choice, then with the one it was asked.
+fn asked_action(supported: &[DndAction]) -> DndAction {
+    match supported.contains(&DndAction::Copy) {
+        true => DndAction::Copy,
+        false => DndAction::None,
+    }
 }
 
 /// XdndPosition's `(x << 16) | y` root position in X pixels at `client_scale`, each half saturated to 16 bits.
@@ -1110,14 +1109,9 @@ impl<D: XwmHandler + SeatHandler> DndFocus<D> for X11Surface {
                     target: self.window_id(),
                     proxy,
 
-                    preferred_action: if metadata.dnd_actions.contains(&DndAction::Copy) {
-                        DndAction::Copy
-                    } else {
-                        DndAction::None
-                    },
+                    preferred_action: asked_action(&metadata.dnd_actions),
                     supported_actions: metadata.dnd_actions,
 
-                    last_pos: location,
                     pos_pending: false,
                     pos_cached: None,
 
@@ -1151,14 +1145,11 @@ impl<D: XwmHandler + SeatHandler> DndFocus<D> for X11Surface {
             return;
         }
 
-        let preferred = {
-            if state.pos_pending {
-                state.pos_cached = Some(location);
-                return;
-            }
-            state.pos_pending = true;
-            state.preferred_action
-        };
+        if state.pos_pending {
+            state.pos_cached = Some(location);
+            return;
+        }
+        state.pos_pending = true;
 
         let Some(xwm_id) = self.xwm_id().filter(|id| id.is_alive()) else {
             return;
@@ -1174,7 +1165,7 @@ impl<D: XwmHandler + SeatHandler> DndFocus<D> for X11Surface {
             0,
             location,
             CURRENT_TIME,
-            preferred.to_x(&xwm.atoms),
+            asked_action(&state.supported_actions).to_x(&xwm.atoms),
         ];
 
         if let Err(err) = xwm.conn.send_event(
