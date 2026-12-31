@@ -157,7 +157,7 @@ use calloop::{
 use portable_atomic::AtomicF64;
 use rustix::fs::OFlags;
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     cmp::Reverse,
     collections::{BinaryHeap, HashMap},
     fmt,
@@ -700,6 +700,8 @@ pub struct X11Wm {
     spaces_advertised: bool,
 
     pub(super) focus_release: FocusReleaseHandle,
+    /// [`Self::set_input_focus`] gave the focus to none: a `FocusIn` read now is of a window left since.
+    focus_let_go: Cell<bool>,
     loop_ops: LoopOps,
 
     span: tracing::Span,
@@ -1225,6 +1227,7 @@ impl X11Wm {
             is_showing_desktop: false,
             spaces_advertised: false,
             focus_release,
+            focus_let_go: Cell::new(false),
             loop_ops,
             span,
         };
@@ -1318,6 +1321,7 @@ impl X11Wm {
     /// which its programs hear nothing. A grab of the server by this window manager holds back every
     /// other connection, but not this.
     pub fn set_input_focus(&self, window: Option<&X11Surface>) -> Result<(), ConnectionError> {
+        self.focus_let_go.set(window.is_none());
         let id = window.map_or(*self.wm_window, |window| window.window_id());
         let (sets, asks) = match window.map_or(WmInputModel::None, |window| window.input_model()) {
             WmInputModel::None => (false, false),
@@ -2777,7 +2781,8 @@ where
             }
         }
         Event::FocusIn(n)
-            if n.detail != NotifyDetail::POINTER
+            if !xwm.focus_let_go.get()
+                && n.detail != NotifyDetail::POINTER
                 && !matches!(n.mode, NotifyMode::GRAB | NotifyMode::UNGRAB) =>
         {
             if xwm.windows.iter().any(|x| x.window_id() == n.event) {
