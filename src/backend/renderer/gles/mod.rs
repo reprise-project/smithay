@@ -59,7 +59,7 @@ use crate::{
             ffi::egl::{self as ffi_egl, types::EGLImage},
         },
     },
-    utils::{Buffer as BufferCoord, Physical, Rectangle, Size, Transform},
+    utils::{Buffer as BufferCoord, Physical, Point, Rectangle, Size, Transform},
 };
 
 #[cfg(all(feature = "wayland_frontend", feature = "use_system_lib"))]
@@ -2918,13 +2918,30 @@ impl GlesFrame<'_, '_> {
 
         tracing::trace!(non_opaque_damage = ?non_opaque_damage, opaque_damage = ?opaque_damage, "drawing texture");
 
+        // Each pixel of the target is one of the texture: Mesa's software renderer reads that faster with
+        // the nearest filter, and copies it faster still.
+        let src_loc = src.loc.to_i32_floor();
+        let unscaled = self.renderer.is_software
+            && program.is_none()
+            && self.tex_program_override.is_none()
+            && transform == Transform::Normal
+            && src.size == Size::from((dest.size.w as f64, dest.size.h as f64))
+            && src.loc == src_loc.to_f64();
+        let filters = (self.renderer.min_filter, self.renderer.max_filter);
+        if unscaled {
+            self.renderer.min_filter = TextureFilter::Nearest;
+            self.renderer.max_filter = TextureFilter::Nearest;
+        }
+
         let non_opaque_render_res = if !non_opaque_damage.is_empty() {
             render_texture(self, &non_opaque_damage)
         } else {
             Ok(())
         };
 
-        let opaque_render_res = if !opaque_damage.is_empty() {
+        let opaque_render_res = if !opaque_damage.is_empty()
+            && !(unscaled && self.copy_texture_from_to(texture, src_loc, dest, &opaque_damage))
+        {
             unsafe {
                 self.renderer.gl.Disable(ffi::BLEND);
             }
@@ -2941,6 +2958,8 @@ impl GlesFrame<'_, '_> {
             Ok(())
         };
 
+        (self.renderer.min_filter, self.renderer.max_filter) = filters;
+
         // Return the damage(s) to be able to re-use the allocation(s)
         std::mem::swap(&mut self.renderer.non_opaque_damage, &mut non_opaque_damage);
         std::mem::swap(&mut self.renderer.opaque_damage, &mut opaque_damage);
@@ -2949,6 +2968,65 @@ impl GlesFrame<'_, '_> {
         opaque_render_res?;
 
         Ok(())
+    }
+
+    /// Copies `damage` of an unscaled texture into the target. `false`, with nothing copied, where it
+    /// has to be drawn.
+    fn copy_texture_from_to(
+        &self,
+        texture: &GlesTexture,
+        src_loc: Point<i32, BufferCoord>,
+        dest: Rectangle<i32, Physical>,
+        damage: &[Rectangle<i32, Physical>],
+    ) -> bool {
+        let GlesTargetInternal::Texture {
+            texture: target, fbo, ..
+        } = &self.target.0
+        else {
+            return false;
+        };
+        let src = Rectangle::new(src_loc, (dest.size.w, dest.size.h).into());
+        let gl = &self.renderer.gl;
+        let mut drawing_into = 0;
+        // SAFETY: a frame draws with its renderer's context current
+        unsafe { gl.GetIntegerv(ffi::DRAW_FRAMEBUFFER_BINDING, &mut drawing_into) };
+        if drawing_into as u32 != *fbo
+            || self.transform != Transform::Normal
+            || texture.0.y_inverted
+            || texture.0.format != target.0.format
+            // The fourth byte of a texture without alpha can be anything.
+            || (target.0.has_alpha && !texture.0.has_alpha)
+            || !Rectangle::from_size(texture.size()).contains_rect(src)
+        {
+            return false;
+        }
+
+        let sync_lock = texture.0.sync.read().unwrap();
+        // SAFETY: as above
+        unsafe {
+            sync_lock.wait_for_upload(gl);
+            let mut from = 0;
+            gl.GenFramebuffers(1, &mut from);
+            gl.BindFramebuffer(ffi::READ_FRAMEBUFFER, from);
+            let (attachment, id) = (ffi::COLOR_ATTACHMENT0, texture.0.texture);
+            gl.FramebufferTexture2D(ffi::READ_FRAMEBUFFER, attachment, ffi::TEXTURE_2D, id, 0);
+            // Not glBlitFramebuffer: into a target without alpha Mesa draws that, slower than the shader.
+            gl.ActiveTexture(ffi::TEXTURE0);
+            gl.BindTexture(ffi::TEXTURE_2D, target.0.texture);
+            let parts = damage.iter().filter_map(|part| {
+                let part = Rectangle::new(dest.loc + part.loc, part.size);
+                part.intersection(dest)?
+                    .intersection(Rectangle::from_size(self.size))
+            });
+            for Rectangle { loc, size } in parts {
+                let from = (src_loc.x + loc.x - dest.loc.x, src_loc.y + loc.y - dest.loc.y);
+                gl.CopyTexSubImage2D(ffi::TEXTURE_2D, 0, loc.x, loc.y, from.0, from.1, size.w, size.h);
+            }
+            gl.BindTexture(ffi::TEXTURE_2D, 0);
+            gl.BindFramebuffer(ffi::READ_FRAMEBUFFER, *fbo);
+            gl.DeleteFramebuffers(1, &from);
+        }
+        true
     }
 
     /// Render a texture to the current target using given projection matrix and alpha.
@@ -3816,6 +3894,209 @@ mod finish_unsynced_tests {
         }
 
         assert!(all_green(&pixels(&mut renderer, &outer)));
+    }
+}
+
+#[cfg(test)]
+mod unscaled_tests {
+    use super::context_activation_tests::test_renderer;
+    use super::*;
+    use crate::backend::renderer::{Bind, ExportMem, Offscreen};
+    use Fourcc::{Argb8888, Xbgr8888, Xrgb8888};
+
+    const TARGET: (i32, i32) = (80, 64);
+    const PICTURE: (i32, i32) = (61, 47);
+
+    // One picture on a frame; the default is copied.
+    struct Case {
+        name: &'static str,
+        copied: bool,
+        from: Fourcc,
+        flipped: bool,
+        to: Fourcc,
+        output: Transform,
+        src: Rectangle<f64, BufferCoord>,
+        dest: Rectangle<i32, Physical>,
+        damage: &'static [(i32, i32, i32, i32)],
+        turned: Transform,
+        alpha: f32,
+        program: bool,
+        overridden: bool,
+        elsewhere: bool,
+    }
+
+    impl Default for Case {
+        fn default() -> Self {
+            Case {
+                name: "plain",
+                copied: true,
+                from: Xrgb8888,
+                flipped: false,
+                to: Xrgb8888,
+                output: Transform::Normal,
+                src: Rectangle::from_size((61.0, 47.0).into()),
+                dest: Rectangle::new((7, 5).into(), PICTURE.into()),
+                damage: &[(0, 0, 61, 47)],
+                turned: Transform::Normal,
+                alpha: 1.0,
+                program: false,
+                overridden: false,
+                elsewhere: false,
+            }
+        }
+    }
+
+    fn pixels(renderer: &mut GlesRenderer, texture: &GlesTexture) -> Vec<u8> {
+        let all = Rectangle::from_size(TARGET.into());
+        let mapping = renderer.copy_texture(texture, all, Argb8888).unwrap();
+        renderer.map_texture(&mapping).unwrap().to_vec()
+    }
+
+    // The bytes of the target and of a second picture that the case may draw into.
+    fn drawn(renderer: &mut GlesRenderer, case: &Case) -> [Vec<u8>; 2] {
+        // The fourth byte of the noise is 3, so in a target without alpha it shows a copy.
+        let noise: Vec<u8> = (0..PICTURE.0 * PICTURE.1)
+            .flat_map(|i| [(i * 37) as u8, (i * 101 / 7) as u8, (i * i) as u8, 3])
+            .collect();
+        let picture = renderer
+            .import_memory(&noise, case.from, PICTURE.into(), case.flipped)
+            .unwrap();
+        let invert = shaders::FRAGMENT_SHADER.replace("color * alpha", "color.gbra * alpha");
+        assert_ne!(invert, shaders::FRAGMENT_SHADER);
+        let program = renderer.compile_custom_texture_shader(invert, &[]).unwrap();
+        let [mut out, mut second]: [GlesTexture; 2] =
+            [case.to, Argb8888].map(|format| renderer.create_buffer(format, TARGET.into()).unwrap());
+        let all = Rectangle::from_size(TARGET.into());
+        for cleared in [&mut second, &mut out] {
+            let mut target = renderer.bind(cleared).unwrap();
+            let mut frame = renderer.render(&mut target, all.size, Transform::Normal).unwrap();
+            frame.clear(Color32F::new(0.2, 0.4, 0.6, 1.0), &[all]).unwrap();
+            frame.finish_unsynced().unwrap();
+        }
+
+        let mut target = renderer.bind(&mut out).unwrap();
+        let GlesTargetInternal::Texture { fbo, .. } = target.0 else {
+            unreachable!()
+        };
+        let mut frame = renderer.render(&mut target, all.size, case.output).unwrap();
+        let mut other = 0;
+        if case.elsewhere {
+            frame
+                .with_context(|gl| unsafe {
+                    gl.GenFramebuffers(1, &mut other);
+                    gl.BindFramebuffer(ffi::DRAW_FRAMEBUFFER, other);
+                    let (at, id) = (ffi::COLOR_ATTACHMENT0, second.tex_id());
+                    gl.FramebufferTexture2D(ffi::DRAW_FRAMEBUFFER, at, ffi::TEXTURE_2D, id, 0);
+                })
+                .unwrap();
+        }
+        if case.overridden {
+            frame.override_default_tex_program(program.clone(), Vec::new());
+        }
+        let damage: Vec<_> = case
+            .damage
+            .iter()
+            .map(|&(x, y, w, h)| Rectangle::new((x, y).into(), (w, h).into()))
+            .collect();
+        frame
+            .render_texture_from_to(
+                &picture,
+                case.src,
+                case.dest,
+                &damage,
+                &[Rectangle::from_size(case.dest.size)],
+                case.turned,
+                case.alpha,
+                case.program.then_some(&program),
+                &[],
+            )
+            .unwrap();
+        // The next picture of the frame is scaled, so it is drawn, with the filters of the renderer.
+        let corner = Rectangle::from_size((13, 9).into());
+        let whole = Rectangle::from_size((61.0, 47.0).into());
+        frame
+            .render_texture_from_to(
+                &picture,
+                whole,
+                corner,
+                &[corner],
+                &[],
+                case.turned,
+                1.0,
+                None,
+                &[],
+            )
+            .unwrap();
+        let read = frame
+            .with_context(|gl| unsafe {
+                let mut read = 0;
+                gl.GetIntegerv(ffi::READ_FRAMEBUFFER_BINDING, &mut read);
+                gl.BindFramebuffer(ffi::DRAW_FRAMEBUFFER, fbo);
+                gl.DeleteFramebuffers(1, &other);
+                assert_eq!(gl.GetError(), ffi::NO_ERROR, "{}", case.name);
+                read
+            })
+            .unwrap();
+        assert_eq!(
+            read as u32, fbo,
+            "{}: a reader finds the frame's target",
+            case.name
+        );
+        frame.finish_unsynced().unwrap();
+        drop(target);
+        [out, second].map(|texture| pixels(renderer, &texture))
+    }
+
+    #[test]
+    fn a_picture_copied_in_software_is_the_picture_that_is_drawn() {
+        let mut renderer = test_renderer();
+        assert!(renderer.is_software);
+        let part = |x, y, w, h| Rectangle::new((x, y).into(), (w, h).into());
+        let at = |x, y| Rectangle::new((x, y).into(), (61, 47).into());
+        #[rustfmt::skip]
+        let cases = [
+            Case::default(),
+            Case { name: "damage in parts", damage: &[(0, 0, 9, 9), (20, 3, 30, 31), (50, 40, 40, 40)], ..Case::default() },
+            Case { name: "a cut piece", src: part(3.0, 4.0, 20.0, 30.0), dest: Rectangle::new((7, 5).into(), (20, 30).into()), ..Case::default() },
+            Case { name: "past the far corner", dest: at(50, 40), ..Case::default() },
+            Case { name: "past the near corner", dest: at(-11, -13), ..Case::default() },
+            Case { name: "an opaque region", from: Argb8888, to: Argb8888, ..Case::default() },
+            Case { name: "an opaque region, no alpha in the target", from: Argb8888, ..Case::default() },
+            Case { name: "a fourth byte that is no alpha", copied: false, to: Argb8888, ..Case::default() },
+            Case { name: "another order of colours", copied: false, from: Xbgr8888, ..Case::default() },
+            Case { name: "upside down in memory", copied: false, flipped: true, ..Case::default() },
+            Case { name: "turned", copied: false, turned: Transform::_180, ..Case::default() },
+            Case { name: "a turned output", copied: false, output: Transform::Flipped180, ..Case::default() },
+            Case { name: "scaled", copied: false, dest: Rectangle::new((7, 5).into(), (61, 30).into()), ..Case::default() },
+            Case { name: "half a pixel off", copied: false, src: part(0.5, 0.0, 61.0, 47.0), ..Case::default() },
+            Case { name: "more than the texture", copied: false, src: part(10.0, 0.0, 61.0, 47.0), ..Case::default() },
+            Case { name: "faded", copied: false, alpha: 0.5, ..Case::default() },
+            Case { name: "a program", copied: false, program: true, ..Case::default() },
+            Case { name: "an overriding program", copied: false, from: Argb8888, overridden: true, ..Case::default() },
+            Case { name: "into another picture for a while", copied: false, elsewhere: true, ..Case::default() },
+        ];
+        for case in &cases {
+            renderer.is_software = false;
+            let [by_draw, second_by_draw] = drawn(&mut renderer, case);
+            renderer.is_software = true;
+            let [out, second] = drawn(&mut renderer, case);
+
+            let colours = |bytes: &[u8]| bytes.chunks(4).map(|p| [p[0], p[1], p[2]]).collect::<Vec<_>>();
+            assert!(colours(&out) == colours(&by_draw), "{}: other colours", case.name);
+            assert!(second == second_by_draw, "{}: another second picture", case.name);
+            if case.to == Argb8888 {
+                assert!(out == by_draw, "{}: another alpha", case.name);
+            }
+            if case.from != Argb8888 {
+                let copied = |bytes: &[u8]| bytes.chunks(4).any(|p| p[3] == 3);
+                assert_eq!(
+                    (copied(&by_draw), copied(&out)),
+                    (false, case.copied),
+                    "{}",
+                    case.name
+                );
+            }
+        }
     }
 }
 
