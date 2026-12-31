@@ -2279,6 +2279,14 @@ where
             }
 
             if n.owner == x11rb::NONE && selection.owner != *selection.window {
+                // A client may destroy its window and at once take the selection with a new one. The
+                // grab holds back a take until the handler has claimed what is free now.
+                let _grab = xwm.grabs.grab()?;
+                if conn.get_selection_owner(selection.atom)?.reply()?.owner != x11rb::NONE {
+                    // The event of that owner follows.
+                    return Ok(());
+                }
+
                 // A real X clients selection went away, not our proxy
                 let selection = selection.type_().unwrap();
                 let reason = match n.subtype {
