@@ -2418,7 +2418,7 @@ where
                             token: Some(token),
                             window,
                             incr: false,
-                            source_data: Vec::new(),
+                            source_data: Default::default(),
                             incr_done: false,
                         };
                         selection.incoming.insert(incoming_window, transfer);
@@ -2646,7 +2646,7 @@ where
                             conn: conn.clone(),
                             incr: false,
                             token: Some(token),
-                            source_data: Vec::new(),
+                            source_data: Default::default(),
                             request: n,
                             property_set: false,
                             flush_property_on_delete: false,

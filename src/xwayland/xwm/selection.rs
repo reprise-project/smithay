@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fmt,
     os::fd::{BorrowedFd, OwnedFd},
     sync::{Arc, Mutex},
@@ -145,7 +145,7 @@ pub struct IncomingTransfer {
     pub window: OwnedX11Window,
 
     pub incr: bool,
-    pub source_data: Vec<u8>,
+    pub source_data: VecDeque<u8>,
     pub incr_done: bool,
 }
 
@@ -190,8 +190,8 @@ impl IncomingTransfer {
             return Ok(true);
         }
 
-        let len = rustix::io::write(fd, &self.source_data)?;
-        self.source_data = self.source_data.split_off(len);
+        let len = rustix::io::write(fd, self.source_data.as_slices().0)?;
+        self.source_data.drain(..len);
 
         Ok(self.source_data.is_empty())
     }
@@ -219,7 +219,7 @@ pub struct OutgoingTransfer {
     pub token: Option<RegistrationToken>,
 
     pub incr: bool,
-    pub source_data: Vec<u8>,
+    pub source_data: VecDeque<u8>,
     pub request: SelectionRequestEvent,
 
     pub property_set: bool,
@@ -251,8 +251,7 @@ impl OutgoingTransfer {
             self.sent_finished = true;
         }
 
-        let mut data = self.source_data.split_off(len);
-        std::mem::swap(&mut data, &mut self.source_data);
+        let data: Vec<u8> = self.source_data.drain(..len).collect();
 
         self.conn.change_property8(
             PropMode::REPLACE,
@@ -410,7 +409,7 @@ pub fn read_selection_callback(
         "Transfer became readable, read {} bytes", len
     );
 
-    transfer.source_data.extend_from_slice(&buf[..len]);
+    transfer.source_data.extend(&buf[..len]);
     if transfer.source_data.len() >= INCR_CHUNK_SIZE {
         if !transfer.incr {
             // start incr transfer
