@@ -40,7 +40,7 @@ use std::{
         Arc, Mutex, MutexGuard, Weak,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tracing::warn;
 use wayland_server::protocol::wl_surface::WlSurface;
@@ -109,6 +109,9 @@ pub enum SpaceAssignment {
 
 pub(super) const SPACE_ASSIGNMENT_ALL: u32 = 0xffffffff;
 const DEFAULT_SYNC_REQUEST_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long a client has to restore its window after it was hidden.
+const RESTORE_TIMEOUT: Duration = Duration::from_secs(1);
+
 // From http://fishsoup.net/misc/wm-spec-synchronization.html
 //   "If the client is continually redrawing, then the last seen value may be out of date when the
 //   window manager sends the message. Picking a number that is 240 later would allow for 1 second
@@ -145,8 +148,9 @@ pub(crate) struct SharedSurfaceState {
     pub(super) wl_surface_id: Option<u32>,
     pub(super) wl_surface_serial: Option<u64>,
     pub(super) mapped_onto: Option<X11Window>,
-    /// Takes the focus only by itself, and did not take it or ask to be active since it was hidden.
-    pub(super) comes_back: bool,
+    /// Until when a window that takes the focus only by itself counts as coming back from hidden,
+    /// unless it takes the focus or asks to be active before.
+    pub(super) comes_back_until: Option<Instant>,
     pub(super) last_configure: Rectangle<i32, Logical>,
     pub(super) override_redirect: bool,
 
@@ -378,7 +382,7 @@ impl X11Surface {
                 pending_configure: None,
                 buffered_configure: None,
                 mapped_onto: None,
-                comes_back: false,
+                comes_back_until: None,
                 last_configure: geometry,
                 override_redirect,
                 title: String::from(""),
@@ -1405,7 +1409,8 @@ impl X11Surface {
     pub fn set_hidden(&self, suspended: bool) -> Result<(), ConnectionError> {
         if suspended != self.is_hidden() {
             let only_asked = self.input_model() == WmInputModel::GloballyActive;
-            self.state.lock().unwrap().comes_back = !suspended && only_asked;
+            self.state.lock().unwrap().comes_back_until =
+                (!suspended && only_asked).then(|| Instant::now() + RESTORE_TIMEOUT);
         }
         if suspended {
             self.change_net_state(&[self.atoms._NET_WM_STATE_HIDDEN], &[])?;

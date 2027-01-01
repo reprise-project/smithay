@@ -1348,7 +1348,8 @@ impl X11Wm {
         let to = if sets { id } else { x11rb::NONE };
         self.conn
             .set_input_focus(InputFocus::NONE, to, x11rb::CURRENT_TIME)?;
-        let comes_back = window.is_some_and(|window| window.state.lock().unwrap().comes_back);
+        let comes_back =
+            window.is_some_and(|w| w.state.lock().unwrap().comes_back_until > Some(Instant::now()));
         let named = match asks && !sets {
             true => comes_back.then_some(*self.wm_window),
             false => Some(id),
@@ -2809,7 +2810,8 @@ where
                 && !matches!(n.mode, NotifyMode::GRAB | NotifyMode::UNGRAB) =>
         {
             let taker = xwm.windows.iter().find(|x| x.window_id() == n.event);
-            if taker.is_some_and(|x| !std::mem::take(&mut x.state.lock().unwrap().comes_back)) {
+            let now = Some(Instant::now());
+            if taker.is_some_and(|x| x.state.lock().unwrap().comes_back_until.take() <= now) {
                 conn.change_property32(
                     PropMode::REPLACE,
                     xwm.screen.root,
@@ -3090,7 +3092,7 @@ where
                     let currently_active_window =
                         xwm.windows.iter().find(|x| x.window_id() == data[2]).cloned();
                     if let Some(surface) = xwm.windows.iter().find(|x| x.window_id() == msg.window).cloned() {
-                        surface.state.lock().unwrap().comes_back = false;
+                        surface.state.lock().unwrap().comes_back_until = None;
                         drop(_guard);
                         state.active_window_request(xwm_id, surface, timestamp, currently_active_window);
                     }
