@@ -72,7 +72,7 @@ use crate::{
         Color32F, Frame, ImportAll, Renderer, Texture,
         utils::{
             Buffer, DamageSet, DamageSnapshot, OpaqueRegions, RendererSurfaceState,
-            RendererSurfaceStateUserData, SurfaceView,
+            RendererSurfaceStateUserData, SurfaceShape, SurfaceView,
         },
     },
     utils::{
@@ -240,6 +240,7 @@ pub struct WaylandSurfaceRenderElement<R: Renderer> {
     buffer_dimensions: Size<i32, BufferCoords>,
     damage: DamageSnapshot<i32, BufferCoords>,
     opaque_regions: OpaqueRegions<i32, Logical>,
+    shape: SurfaceShape,
     texture: WaylandSurfaceTexture<R>,
 }
 
@@ -319,6 +320,7 @@ impl<R: Renderer + ImportAll> WaylandSurfaceRenderElement<R> {
                 .opaque_regions()
                 .map(OpaqueRegions::from_slice)
                 .unwrap_or_default(),
+            shape: data.shape.clone(),
             texture,
         })
     }
@@ -398,6 +400,23 @@ fn damage_on_output(
             rect.intersection(Rectangle::from_size(dst_size))
         })
         .collect()
+}
+
+/// `shape` of a buffer whose part `src` is drawn `dst` large. Each edge goes to the nearest pixel, so
+/// that rectangles which touch leave no gap.
+fn shape_on_output(
+    shape: &[Rectangle<i32, BufferCoords>],
+    src: Rectangle<f64, BufferCoords>,
+    dst: Size<i32, Physical>,
+) -> impl Iterator<Item = Rectangle<i32, Physical>> {
+    let scale = Scale::from((dst.w as f64 / src.size.w, dst.h as f64 / src.size.h));
+    let at = move |corner: Point<i32, BufferCoords>| {
+        let corner = (corner.to_f64() - src.loc).upscale(scale);
+        Point::from((corner.x.round() as i32, corner.y.round() as i32))
+    };
+    shape
+        .iter()
+        .map(move |rect| Rectangle::from_extremities(at(rect.loc), at(rect.loc + rect.size)))
 }
 
 /// How many pixels past its own a texel shows in, with `texels` stretched over `pixels` by linear
@@ -493,6 +512,16 @@ where
         opaque_regions: &[Rectangle<i32, Physical>],
         _cache: Option<&UserDataMap>,
     ) -> Result<(), R::Error> {
+        let shown: Vec<_>;
+        let damage = match &self.shape {
+            Some(shape) => {
+                shown = shape_on_output(shape, src, dst.size)
+                    .flat_map(|rect| damage.iter().filter_map(move |damage| damage.intersection(rect)))
+                    .collect();
+                &shown[..]
+            }
+            None => damage,
+        };
         match self.texture {
             WaylandSurfaceTexture::Texture(ref texture) => frame.render_texture_from_to(
                 texture,
@@ -535,6 +564,34 @@ mod tests {
 
     fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Physical> {
         Rectangle::new((x, y).into(), (w, h).into())
+    }
+
+    #[test]
+    fn rectangles_of_a_shape_that_touch_leave_no_gap_and_none_overlap() {
+        let row = |y: i32, w: i32| Rectangle::new((0, y).into(), (w, 1).into());
+        let shape = [row(0, 3), row(1, 5), row(2, 4)];
+        let shown = |src: (f64, f64, f64, f64), dst: (i32, i32)| {
+            let src = Rectangle::new((src.0, src.1).into(), (src.2, src.3).into());
+            shape_on_output(&shape, src, dst.into()).collect::<Vec<_>>()
+        };
+        let whole = (0.0, 0.0, 8.0, 4.0);
+        assert_eq!(
+            shown(whole, (8, 4)),
+            [rect(0, 0, 3, 1), rect(0, 1, 5, 1), rect(0, 2, 4, 1)]
+        );
+        assert_eq!(
+            shown(whole, (10, 5)),
+            [rect(0, 0, 4, 1), rect(0, 1, 6, 2), rect(0, 3, 5, 1)]
+        );
+        assert_eq!(
+            shown(whole, (12, 6)),
+            [rect(0, 0, 5, 2), rect(0, 2, 8, 1), rect(0, 3, 6, 2)]
+        );
+        // A crop of the buffer, drawn twice as large.
+        assert_eq!(
+            shown((2.0, 1.0, 6.0, 3.0), (12, 6)),
+            [rect(-4, -2, 6, 2), rect(-4, 0, 10, 2), rect(-4, 2, 8, 2)]
+        );
     }
 
     #[test]

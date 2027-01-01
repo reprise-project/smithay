@@ -186,6 +186,7 @@ use x11rb::{
         randr::{ConnectionExt as _, Notify, NotifyMask},
         render::{ConnectionExt as _, CreatePictureAux, PictureWrapper},
         res::{ClientIdMask, ClientIdSpec, query_client_ids},
+        shape::{ConnectionExt as _, SK},
         sync::{ConnectionExt as _, Counter},
         xfixes::ConnectionExt as _,
         xproto::{
@@ -215,6 +216,7 @@ pub enum SelectionGone {
 pub mod settings;
 use settings::{NameError, Value, XSettings};
 mod selection;
+mod shape;
 mod surface;
 mod wait;
 use self::dnd::XWmDnd;
@@ -457,6 +459,11 @@ pub trait XwmHandler {
     fn property_notify(&mut self, xwm: XwmId, window: X11Surface, property: WmWindowProperty) {
         let _ = (xwm, window, property);
     }
+    /// The visible shape of the window (SHAPE extension) changed, maybe without a new picture: its
+    /// surface has damage to draw.
+    fn shape_changed(&mut self, xwm: XwmId, window: X11Surface) {
+        let _ = (xwm, window);
+    }
     /// Window requests to be maximized.
     fn maximize_request(&mut self, xwm: XwmId, window: X11Surface) {
         let _ = (xwm, window);
@@ -695,6 +702,7 @@ pub struct X11Wm {
     client_list: Vec<X11Window>,
     // bottom -> top
     client_list_stacking: Vec<X11Window>,
+    refused_shapes: u8,
 
     is_showing_desktop: bool,
     spaces_advertised: bool,
@@ -1183,7 +1191,8 @@ impl X11Wm {
         if !_xfixes_data.present {
             return Err(ConnectionError::UnsupportedExtension.into());
         }
-        conn.xfixes_query_version(1, 0)?.reply_unchecked()?; // we just need version 1 for clipboard monitoring
+        conn.xfixes_query_version(2, 0)?.reply_unchecked()?; // version 2 for regions
+        conn.shape_query_version()?.reply()?;
 
         let clipboard = XWmSelection::new(&conn, &screen, &atoms, atoms.CLIPBOARD)?;
         let primary = XWmSelection::new(&conn, &screen, &atoms, atoms.PRIMARY)?;
@@ -1224,6 +1233,7 @@ impl X11Wm {
             windows: Vec::new(),
             client_list: Vec::new(),
             client_list_stacking: Vec::new(),
+            refused_shapes: 0,
             is_showing_desktop: false,
             spaces_advertised: false,
             focus_release,
@@ -1923,6 +1933,10 @@ where
                 return Ok(());
             }
 
+            // Ahead of requests whose replies are awaited below, so its own needs no wait.
+            conn.shape_select_input(n.window, true)?;
+            let shape = conn.shape_query_extents(n.window)?;
+
             let geo = conn.get_geometry(n.window)?.reply()?;
             let geometry = Rectangle::<i32, Client>::new(
                 (geo.x as i32, geo.y as i32).into(),
@@ -1943,6 +1957,19 @@ where
                 xwm.dnd.xdnd_active.clone(),
             );
             surface.update_properties()?;
+            let shape = shape.reply()?;
+            let at = (shape.bounding_shape_extents_x, shape.bounding_shape_extents_y);
+            let size = (
+                shape.bounding_shape_extents_width,
+                shape.bounding_shape_extents_height,
+            );
+            surface.update_shape(
+                &xwm.grabs,
+                &mut xwm.refused_shapes,
+                shape.bounding_shaped,
+                at,
+                size,
+            )?;
             xwm.windows.push(surface.clone());
 
             drop(_guard);
@@ -2003,6 +2030,7 @@ where
                     }
 
                     surface.state.lock().unwrap().mapped_onto = Some(frame_win);
+                    surface.shape_frame()?;
 
                     // A MapRequest can only happen when an X11 window does not have the
                     // override-redirect flag set. It's possible for a window to be created as
@@ -3180,6 +3208,20 @@ where
                             .reply_unchecked()?
                             .map(|reply| String::from_utf8(reply.name)),
                     )
+                }
+            }
+        }
+        Event::ShapeNotify(n) if n.shape_kind == SK::BOUNDING => {
+            if let Some(surface) = xwm
+                .windows
+                .iter()
+                .find(|x| x.window_id() == n.affected_window)
+                .cloned()
+            {
+                let (at, size) = ((n.extents_x, n.extents_y), (n.extents_width, n.extents_height));
+                if surface.update_shape(&xwm.grabs, &mut xwm.refused_shapes, n.shaped, at, size)? {
+                    drop(_guard);
+                    state.shape_changed(xwm_id, surface);
                 }
             }
         }
