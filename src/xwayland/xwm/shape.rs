@@ -9,7 +9,7 @@ use x11rb::{
     protocol::{
         shape::SK,
         xfixes::{ConnectionExt as _, FetchRegionReply},
-        xproto::Rectangle as XRectangle,
+        xproto::{ConnectionExt as _, Rectangle as XRectangle},
     },
     rust_connection::ConnectionError,
     x11_utils::TryParse,
@@ -30,8 +30,6 @@ const MAX_PIXELS: u32 = 1 << 24;
 #[derive(Debug, Default)]
 pub(super) struct Shape {
     rects: SurfaceShape,
-    /// The picture starts at the outer edge of the border, the shape at the inner one.
-    pub(super) border: u16,
     /// The size of the window as it had too many rectangles.
     refused_at: Option<Size<i32, Logical>>,
 }
@@ -44,10 +42,9 @@ impl X11Surface {
         at: (i16, i16),
         size: (u16, u16),
     ) -> Result<bool, ReplyOrIdError> {
-        let (border, refused) = {
+        let refused = {
             let state = self.state.lock().unwrap();
-            let refused = state.shape.refused_at == Some(state.last_configure.size);
-            (i32::from(state.shape.border), refused)
+            state.shape.refused_at == Some(state.last_configure.size)
         };
         let small = u32::from(size.0) * u32::from(size.1) <= MAX_PIXELS;
         let conn = self.conn.upgrade().filter(|_| shaped && small && !refused);
@@ -60,16 +57,25 @@ impl X11Surface {
                 let extents = XRectangle { x, y, width, height };
                 conn.xfixes_create_region(inside, &[extents])?;
                 conn.xfixes_intersect_region(region, inside, region)?;
-                let answer = conn.xfixes_fetch_region(region)?;
+                let (answer, geometry) = (
+                    conn.xfixes_fetch_region(region)?,
+                    conn.get_geometry(self.window_id())?,
+                );
                 conn.xfixes_destroy_region(region)?;
                 conn.xfixes_destroy_region(inside)?;
-                answer.raw_reply_unchecked()?
+                answer.raw_reply_unchecked()?.zip(geometry.reply_unchecked()?)
             }
             None => None,
         };
-        let many = answer.as_ref().is_some_and(|a| a.len() > 32 + MAX_RECTS * 8);
+        let many = answer.as_ref().is_some_and(|(a, _)| a.len() > 32 + MAX_RECTS * 8);
         let rects = match answer.filter(|_| !many) {
-            Some(answer) => {
+            Some((answer, geometry)) => {
+                // The picture starts at the outer edge of the border, the shape at the inner one. A managed
+                // window loses its border before it shows.
+                let border = match self.is_override_redirect() {
+                    true => i32::from(geometry.border_width),
+                    false => 0,
+                };
                 let (region, _) = FetchRegionReply::try_parse(&answer).map_err(ConnectionError::from)?;
                 let rects = region.rectangles.iter().map(|r| {
                     let at = (i32::from(r.x) + border, i32::from(r.y) + border);

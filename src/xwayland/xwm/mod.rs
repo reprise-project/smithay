@@ -1955,9 +1955,6 @@ where
                 xwm.dnd.xdnd_active.clone(),
             );
             surface.update_properties()?;
-            if n.override_redirect {
-                surface.state.lock().unwrap().shape.border = n.border_width;
-            }
             let shape = shape.reply()?;
             let at = (shape.bounding_shape_extents_x, shape.bounding_shape_extents_y);
             let size = (
@@ -2195,11 +2192,7 @@ where
                 );
             } else if let Some(surface) = xwm.windows.iter().find(|x| x.window_id() == n.window).cloned() {
                 if surface.is_override_redirect() {
-                    {
-                        let mut state = surface.state.lock().unwrap();
-                        state.last_configure = geometry;
-                        state.shape.border = n.border_width;
-                    }
+                    surface.state.lock().unwrap().last_configure = geometry;
                     drop(_guard);
                     state.configure_notify(
                         xwm_id,
