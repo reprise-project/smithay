@@ -21,17 +21,22 @@ const MAX_RECTS: usize = 8192;
 /// In the extents of a shape: bounds the answer before it is read, as a shape has at most one rectangle
 /// for every two of its pixels.
 const MAX_PIXELS: u32 = 1 << 24;
+/// After so many answers with too many rectangles no shape is read any more, of any window: each can
+/// keep the event loop waiting for a good part of a second.
+const MAX_REFUSED: u8 = 8;
 
 impl X11Surface {
     /// Reads the shape, whose extents are `at` and `size`. `true` when the window shows otherwise now.
     pub(super) fn update_shape(
         &self,
+        refused: &mut u8,
         shaped: bool,
         at: (i16, i16),
         size: (u16, u16),
     ) -> Result<bool, ReplyOrIdError> {
         let small = u32::from(size.0) * u32::from(size.1) <= MAX_PIXELS;
-        let answer = match self.conn.upgrade().filter(|_| shaped && small) {
+        let read = shaped && small && *refused < MAX_REFUSED;
+        let answer = match self.conn.upgrade().filter(|_| read) {
             Some(conn) => {
                 let (region, inside) = (conn.generate_id()?, conn.generate_id()?);
                 conn.xfixes_create_region_from_window(region, self.window_id(), SK::BOUNDING)?;
@@ -47,7 +52,11 @@ impl X11Surface {
             }
             None => None,
         };
-        let shape = match answer.filter(|answer| answer.len() <= 32 + MAX_RECTS * 8) {
+        let shape = match answer {
+            Some(answer) if answer.len() > 32 + MAX_RECTS * 8 => {
+                *refused += 1;
+                None
+            }
             Some(answer) => {
                 let (region, _) = FetchRegionReply::try_parse(&answer).map_err(ConnectionError::from)?;
                 let rects = region.rectangles.iter().map(|r| {

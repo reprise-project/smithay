@@ -702,6 +702,7 @@ pub struct X11Wm {
     client_list: Vec<X11Window>,
     // bottom -> top
     client_list_stacking: Vec<X11Window>,
+    refused_shapes: u8,
 
     is_showing_desktop: bool,
     spaces_advertised: bool,
@@ -1232,6 +1233,7 @@ impl X11Wm {
             windows: Vec::new(),
             client_list: Vec::new(),
             client_list_stacking: Vec::new(),
+            refused_shapes: 0,
             is_showing_desktop: false,
             spaces_advertised: false,
             focus_release,
@@ -1961,7 +1963,7 @@ where
                 shape.bounding_shape_extents_width,
                 shape.bounding_shape_extents_height,
             );
-            surface.update_shape(shape.bounding_shaped, at, size)?;
+            surface.update_shape(&mut xwm.refused_shapes, shape.bounding_shaped, at, size)?;
             xwm.windows.push(surface.clone());
 
             drop(_guard);
@@ -3211,7 +3213,7 @@ where
                 .cloned()
             {
                 let (at, size) = ((n.extents_x, n.extents_y), (n.extents_width, n.extents_height));
-                if surface.update_shape(n.shaped, at, size)? {
+                if surface.update_shape(&mut xwm.refused_shapes, n.shaped, at, size)? {
                     drop(_guard);
                     state.shape_changed(xwm_id, surface);
                 }
