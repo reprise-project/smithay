@@ -145,6 +145,8 @@ pub(crate) struct SharedSurfaceState {
     pub(super) wl_surface_id: Option<u32>,
     pub(super) wl_surface_serial: Option<u64>,
     pub(super) mapped_onto: Option<X11Window>,
+    /// Takes the focus only by itself, and did not take it or ask to be active since it was hidden.
+    pub(super) comes_back: bool,
     pub(super) last_configure: Rectangle<i32, Logical>,
     pub(super) override_redirect: bool,
 
@@ -376,6 +378,7 @@ impl X11Surface {
                 pending_configure: None,
                 buffered_configure: None,
                 mapped_onto: None,
+                comes_back: false,
                 last_configure: geometry,
                 override_redirect,
                 title: String::from(""),
@@ -1400,6 +1403,10 @@ impl X11Surface {
     ///
     /// Allows the client to e.g. stop rendering.
     pub fn set_hidden(&self, suspended: bool) -> Result<(), ConnectionError> {
+        if suspended != self.is_hidden() {
+            let only_asked = self.input_model() == WmInputModel::GloballyActive;
+            self.state.lock().unwrap().comes_back = !suspended && only_asked;
+        }
         if suspended {
             self.change_net_state(&[self.atoms._NET_WM_STATE_HIDDEN], &[])?;
         } else {
