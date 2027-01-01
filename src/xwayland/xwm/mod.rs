@@ -1963,7 +1963,13 @@ where
                 shape.bounding_shape_extents_width,
                 shape.bounding_shape_extents_height,
             );
-            surface.update_shape(&mut xwm.refused_shapes, shape.bounding_shaped, at, size)?;
+            surface.update_shape(
+                &xwm.grabs,
+                &mut xwm.refused_shapes,
+                shape.bounding_shaped,
+                at,
+                size,
+            )?;
             xwm.windows.push(surface.clone());
 
             drop(_guard);
@@ -3213,7 +3219,7 @@ where
                 .cloned()
             {
                 let (at, size) = ((n.extents_x, n.extents_y), (n.extents_width, n.extents_height));
-                if surface.update_shape(&mut xwm.refused_shapes, n.shaped, at, size)? {
+                if surface.update_shape(&xwm.grabs, &mut xwm.refused_shapes, n.shaped, at, size)? {
                     drop(_guard);
                     state.shape_changed(xwm_id, surface);
                 }

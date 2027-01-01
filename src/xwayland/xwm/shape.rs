@@ -1,6 +1,8 @@
 //! The visible shape of an X11 window (SHAPE extension). Xwayland hands over the whole picture of a
 //! window and only its input shape.
 
+use std::sync::Arc;
+
 use x11rb::{
     connection::Connection as _,
     errors::ReplyOrIdError,
@@ -14,7 +16,10 @@ use x11rb::{
 };
 
 use super::{X11Surface, surface::SharedSurfaceState};
-use crate::{backend::renderer::utils::set_surface_shape, utils::Rectangle};
+use crate::{
+    backend::renderer::utils::set_surface_shape,
+    utils::{Rectangle, x11rb::ServerGrabs},
+};
 
 /// A window of more rectangles is drawn whole.
 const MAX_RECTS: usize = 8192;
@@ -29,6 +34,7 @@ impl X11Surface {
     /// Reads the shape, whose extents are `at` and `size`. `true` when the window shows otherwise now.
     pub(super) fn update_shape(
         &self,
+        grabs: &Arc<ServerGrabs>,
         refused: &mut u8,
         shaped: bool,
         at: (i16, i16),
@@ -38,6 +44,8 @@ impl X11Surface {
         let read = shaped && small && *refused < MAX_REFUSED;
         let answer = match self.conn.upgrade().filter(|_| read) {
             Some(conn) => {
+                // Else the server serves other clients between the pieces of a large answer.
+                let _grab = grabs.grab()?;
                 let (region, inside) = (conn.generate_id()?, conn.generate_id()?);
                 conn.xfixes_create_region_from_window(region, self.window_id(), SK::BOUNDING)?;
                 // The shape can have grown since.
