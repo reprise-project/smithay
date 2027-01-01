@@ -1337,8 +1337,13 @@ impl X11Wm {
 
     /// Gives the X11 input focus to `window`, or to none, and names it as the active window
     ///
-    /// A window that takes the focus only by itself is asked to, and nobody has it until then. With
-    /// none the window manager's own window is named: to Wine `NONE` is a focus change under way, of
+    /// A window that takes the focus only by itself is asked to. Nobody has the focus until then,
+    /// and the window is named as it takes it. One that comes back from hidden is named later, when
+    /// its client asks to be active or the compositor says so: Wine puts a window in front once it
+    /// is named, and a game that has not restored itself yet would be minimized again. Nobody is
+    /// named meanwhile, from before the client can ask: after that Wine takes it for a refusal.
+    ///
+    /// Nobody is the window manager's own window: to Wine `NONE` is a focus change under way, of
     /// which its programs hear nothing. A grab of the server by this window manager holds back every
     /// other connection, but not this.
     pub fn set_input_focus(&self, window: Option<&X11Surface>) -> Result<(), ConnectionError> {
@@ -1353,13 +1358,21 @@ impl X11Wm {
         let to = if sets { id } else { x11rb::NONE };
         self.conn
             .set_input_focus(InputFocus::NONE, to, x11rb::CURRENT_TIME)?;
-        self.conn.change_property32(
-            PropMode::REPLACE,
-            self.screen.root,
-            self.atoms._NET_ACTIVE_WINDOW,
-            AtomEnum::WINDOW,
-            &[id],
-        )?;
+        let comes_back =
+            window.is_some_and(|w| w.state.lock().unwrap().comes_back_until > Some(Instant::now()));
+        let named = match asks && !sets {
+            true => comes_back.then_some(*self.wm_window),
+            false => Some(id),
+        };
+        if let Some(named) = named {
+            self.conn.change_property32(
+                PropMode::REPLACE,
+                self.screen.root,
+                self.atoms._NET_ACTIVE_WINDOW,
+                AtomEnum::WINDOW,
+                &[named],
+            )?;
+        }
         if asks {
             // Wine ignores CURRENT_TIME while another of its windows is in front.
             let _wait = ServerWait::begin();
@@ -2824,7 +2837,9 @@ where
                 && n.detail != NotifyDetail::POINTER
                 && !matches!(n.mode, NotifyMode::GRAB | NotifyMode::UNGRAB) =>
         {
-            if xwm.windows.iter().any(|x| x.window_id() == n.event) {
+            let taker = xwm.windows.iter().find(|x| x.window_id() == n.event);
+            let now = Some(Instant::now());
+            if taker.is_some_and(|x| x.state.lock().unwrap().comes_back_until.take() <= now) {
                 conn.change_property32(
                     PropMode::REPLACE,
                     xwm.screen.root,
@@ -3105,6 +3120,7 @@ where
                     let currently_active_window =
                         xwm.windows.iter().find(|x| x.window_id() == data[2]).cloned();
                     if let Some(surface) = xwm.windows.iter().find(|x| x.window_id() == msg.window).cloned() {
+                        surface.state.lock().unwrap().comes_back_until = None;
                         drop(_guard);
                         state.active_window_request(xwm_id, surface, timestamp, currently_active_window);
                     }
