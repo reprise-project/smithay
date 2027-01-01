@@ -1,7 +1,7 @@
 use crate::{
     backend::{
         input::{InputTime, KeyState},
-        renderer::utils::RendererSurfaceStateUserData,
+        renderer::utils::{RendererSurfaceStateUserData, SurfaceShape},
     },
     input::{
         Seat, SeatHandler,
@@ -63,7 +63,7 @@ use x11rb::{
     x11_utils::X11Error,
 };
 
-use super::{X11Wm, XwmId, send_configure_notify, shape::Shape, wait::ServerWait};
+use super::{X11Wm, XwmId, send_configure_notify, wait::ServerWait};
 
 /// X11 window managed by an [`X11Wm`](super::X11Wm)
 #[derive(Debug, Clone)]
@@ -193,7 +193,7 @@ pub(crate) struct SharedSurfaceState {
         Serial,
     )>,
     pub(super) pending_ping_timestamp: Option<u32>,
-    pub(super) shape: Shape,
+    pub(super) shape: SurfaceShape,
 }
 
 pub(super) type Protocols = Vec<WMProtocol>;

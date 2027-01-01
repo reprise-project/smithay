@@ -57,6 +57,10 @@ pub struct RendererSurfaceState {
 
 pub(crate) type SurfaceShape = Option<Arc<[Rectangle<i32, BufferCoord>]>>;
 
+/// Handed on to each new buffer of the surface.
+#[derive(Debug, Default)]
+struct KeptShape(Mutex<SurfaceShape>);
+
 /// SAFETY: Only thing unsafe here is the `Box<dyn Any>`, which are the textures.
 /// Those are guarded by our Renderers handling thread-safety and the `ContextId`.
 /// Theoretically a renderer could be thread-safe, but its texture type isn't, but that is **very** theoretical.
@@ -227,8 +231,8 @@ impl RendererSurfaceState {
 
         self.shape = states
             .data_map
-            .get::<Mutex<SurfaceShape>>()
-            .and_then(|shape| shape.lock().unwrap().clone());
+            .get::<KeptShape>()
+            .and_then(|kept| kept.0.lock().unwrap().clone());
 
         let Some(buffer_dimensions) = self.buffer_dimensions else {
             // nothing to be done without a buffer
@@ -428,10 +432,8 @@ impl RendererSurfaceState {
 #[cfg(feature = "xwayland")]
 pub(crate) fn set_surface_shape(surface: &WlSurface, shape: SurfaceShape) {
     compositor::with_states(surface, |states| {
-        let kept = states
-            .data_map
-            .get_or_insert_threadsafe(Mutex::<SurfaceShape>::default);
-        *kept.lock().unwrap() = shape.clone();
+        let kept = states.data_map.get_or_insert_threadsafe(KeptShape::default);
+        *kept.0.lock().unwrap() = shape.clone();
         if let Some(data) = states.data_map.get::<RendererSurfaceStateUserData>() {
             let mut data = data.lock().unwrap();
             data.shape = shape;
