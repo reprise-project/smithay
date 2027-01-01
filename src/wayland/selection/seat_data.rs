@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_device_v1::EVT_PRIMARY_SELECTION_SINCE;
 use wayland_server::protocol::wl_data_device::WlDataDevice;
 use wayland_server::{Client, DisplayHandle, Resource};
@@ -11,9 +13,9 @@ use super::{SelectionHandler, SelectionTarget};
 /// The data is shared across primary, data device, and data control selections.
 pub(crate) struct SeatData<U: Clone + Sync + Send + 'static> {
     known_devices: Vec<SelectionDevice>,
-    clipboard_selection: Option<OfferReplySource<U>>,
+    clipboard_selection: Option<Arc<OfferReplySource<U>>>,
     clipboard_selection_focus: Option<Client>,
-    primary_selection: Option<OfferReplySource<U>>,
+    primary_selection: Option<Arc<OfferReplySource<U>>>,
     primary_selection_focus: Option<Client>,
 }
 
@@ -63,13 +65,13 @@ impl<U: Clone + Send + Sync + 'static> SeatData<U> {
     ) where
         D: SelectionHandler<SelectionUserData = U> + 'static,
     {
-        if let Some(OfferReplySource::Client(source)) = self.clipboard_selection.as_ref() {
+        if let Some(OfferReplySource::Client(source)) = self.clipboard_selection.as_deref() {
             match new_selection.as_ref() {
                 Some(OfferReplySource::Client(new_source)) if new_source == source => return,
                 _ => source.cancel(),
             }
         }
-        self.clipboard_selection = new_selection;
+        self.clipboard_selection = new_selection.map(Arc::new);
         self.send_selection::<D>(dh, SelectionTarget::Clipboard, None, true)
     }
 
@@ -93,24 +95,24 @@ impl<U: Clone + Send + Sync + 'static> SeatData<U> {
     where
         D: SelectionHandler<SelectionUserData = U> + 'static,
     {
-        if let Some(OfferReplySource::Client(source)) = self.primary_selection.as_ref() {
+        if let Some(OfferReplySource::Client(source)) = self.primary_selection.as_deref() {
             match new_selection.as_ref() {
                 Some(OfferReplySource::Client(new_source)) if new_source == source => return,
                 _ => source.cancel(),
             }
         }
-        self.primary_selection = new_selection;
+        self.primary_selection = new_selection.map(Arc::new);
         self.send_selection::<D>(dh, SelectionTarget::Primary, None, true)
     }
 
     /// Get the current selection which will be used as a clipboard selection.
     pub fn get_clipboard_selection(&self) -> Option<&OfferReplySource<U>> {
-        self.clipboard_selection.as_ref()
+        self.clipboard_selection.as_deref()
     }
 
     /// Get the current selection which will be used as a primary selection.
     pub fn get_primary_selection(&self) -> Option<&OfferReplySource<U>> {
-        self.primary_selection.as_ref()
+        self.primary_selection.as_deref()
     }
 
     /// Send selection for the given [`SelectionTarget`]. The data control devices should only
@@ -197,7 +199,7 @@ impl<U: Clone + Send + Sync + 'static> SeatData<U> {
                         None => continue,
                     };
 
-                    let offer = SelectionOffer::new::<D>(dh, device, client_id, selection.clone());
+                    let offer = SelectionOffer::new::<D>(dh, device, client_id, selection);
 
                     device.offer(&offer);
 

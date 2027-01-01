@@ -1,5 +1,5 @@
 use std::os::unix::io::OwnedFd;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use tracing::debug;
 use wayland_protocols::ext::data_control::v1::server::ext_data_control_offer_v1::{
@@ -69,7 +69,7 @@ impl SelectionOffer {
         dh: &DisplayHandle,
         device: &SelectionDevice,
         client_id: ClientId,
-        data: OfferReplySource<D::SelectionUserData>,
+        source: &Arc<OfferReplySource<D::SelectionUserData>>,
     ) -> Self
     where
         D: SelectionHandler + 'static,
@@ -81,7 +81,7 @@ impl SelectionOffer {
         let data = Arc::new(OfferReplyData {
             device_kind,
             seat: device.seat(),
-            source: data,
+            source: Arc::downgrade(source),
         });
         let backend = dh.backend_handle();
 
@@ -115,7 +115,9 @@ impl SelectionOffer {
 
 struct OfferReplyData<U: Clone + Send + Sync + 'static> {
     device_kind: DataDeviceKind,
-    source: OfferReplySource<U>,
+    /// Gone once the seat's selection is replaced: a client without the focus hears of no newer
+    /// offer and keeps this one.
+    source: Weak<OfferReplySource<U>>,
     seat: WlSeat,
 }
 
@@ -174,10 +176,15 @@ where
             }
         };
 
-        if !self.source.contains_mime_type(&mime_type) {
+        let Some(source) = self.source.upgrade() else {
+            debug!("Denying a {object_name}.receive of a replaced selection");
+            return None;
+        };
+
+        if !source.contains_mime_type(&mime_type) {
             debug!("Denying a {object_name}.receive with invalid mime type");
         } else {
-            match &self.source {
+            match &*source {
                 OfferReplySource::Client(source) => {
                     source.send(mime_type, fd);
                 }
