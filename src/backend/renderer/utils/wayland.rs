@@ -51,7 +51,11 @@ pub struct RendererSurfaceState {
     pub(crate) textures: HashMap<ErasedContextId, Box<dyn Any>>,
     pub(crate) surface_view: Option<SurfaceView>,
     pub(crate) opaque_regions: Vec<Rectangle<i32, Logical>>,
+    /// The part of the buffer that shows; `None` for all of it.
+    pub(crate) shape: SurfaceShape,
 }
+
+pub(crate) type SurfaceShape = Option<Arc<[Rectangle<i32, BufferCoord>]>>;
 
 /// SAFETY: Only thing unsafe here is the `Box<dyn Any>`, which are the textures.
 /// Those are guarded by our Renderers handling thread-safety and the `ContextId`.
@@ -221,6 +225,11 @@ impl RendererSurfaceState {
             None => {}
         };
 
+        self.shape = states
+            .data_map
+            .get::<Mutex<SurfaceShape>>()
+            .and_then(|shape| shape.lock().unwrap().clone());
+
         let Some(buffer_dimensions) = self.buffer_dimensions else {
             // nothing to be done without a buffer
             return;
@@ -381,11 +390,22 @@ impl RendererSurfaceState {
         // To make it easier for upstream, but to no re-allocate a
         // new vec if the opaque regions change for return None
         // on empty regions
-        if self.opaque_regions.is_empty() {
+        if self.opaque_regions.is_empty() || self.shape.is_some() {
             return None;
         }
 
         Some(&self.opaque_regions[..])
+    }
+
+    /// Whether the surface shows at `point`, or its shape is cut out there
+    pub fn shows_at(&self, point: Point<f64, Logical>) -> bool {
+        let (Some(shape), Some(view)) = (&self.shape, self.surface_view) else {
+            return true;
+        };
+        // A shaped surface is an X11 window's: one buffer pixel for each of its own.
+        let at = view.rect_to_local(Rectangle::new(point, Size::default())).loc;
+        let at = Point::<i32, BufferCoord>::from((at.x.floor() as i32, at.y.floor() as i32));
+        shape.iter().any(|rect| rect.contains(at))
     }
 
     /// Gets the [`SurfaceView`] of this surface
@@ -402,6 +422,23 @@ impl RendererSurfaceState {
         self.buffer_has_alpha = None;
         self.opaque_regions.clear();
     }
+}
+
+/// Shows `surface` only inside `shape` from now on.
+#[cfg(feature = "xwayland")]
+pub(crate) fn set_surface_shape(surface: &WlSurface, shape: SurfaceShape) {
+    compositor::with_states(surface, |states| {
+        let kept = states
+            .data_map
+            .get_or_insert_threadsafe(Mutex::<SurfaceShape>::default);
+        *kept.lock().unwrap() = shape.clone();
+        if let Some(data) = states.data_map.get::<RendererSurfaceStateUserData>() {
+            let mut data = data.lock().unwrap();
+            data.shape = shape;
+            let whole = data.buffer_dimensions.map(Rectangle::from_size);
+            data.damage.add(whole);
+        }
+    });
 }
 
 /// Handler to let smithay take over buffer management.

@@ -63,7 +63,7 @@ use x11rb::{
     x11_utils::X11Error,
 };
 
-use super::{X11Wm, XwmId, send_configure_notify, wait::ServerWait};
+use super::{X11Wm, XwmId, send_configure_notify, shape::Shape, wait::ServerWait};
 
 /// X11 window managed by an [`X11Wm`](super::X11Wm)
 #[derive(Debug, Clone)]
@@ -149,7 +149,7 @@ pub(crate) struct SharedSurfaceState {
     pub(super) override_redirect: bool,
 
     // The associated wl_surface.
-    wl_surface: Option<WlSurface>,
+    pub(super) wl_surface: Option<WlSurface>,
     opaque_regions_hook_id: Option<HookId>,
     deferred_sync_hook_id: Option<HookId>,
 
@@ -193,6 +193,7 @@ pub(crate) struct SharedSurfaceState {
         Serial,
     )>,
     pub(super) pending_ping_timestamp: Option<u32>,
+    pub(super) shape: Shape,
 }
 
 pub(super) type Protocols = Vec<WMProtocol>;
@@ -398,6 +399,7 @@ impl X11Surface {
                 frame_extents: Default::default(),
                 pending_enter: None,
                 pending_ping_timestamp: None,
+                shape: Default::default(),
             })),
             xdnd_active,
             focus_release: xwm.map(|wm| wm.focus_release.clone()),
@@ -959,6 +961,7 @@ impl X11Surface {
             }
         }
         state.wl_surface = surface;
+        state.show_shape();
 
         if let Some(wl_surface) = state.wl_surface.clone() {
             self.register_opaque_regions_hook::<D>(&mut state, &wl_surface);
