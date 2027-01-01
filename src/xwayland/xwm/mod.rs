@@ -426,7 +426,7 @@ pub trait XwmHandler {
     fn mapped_override_redirect_window(&mut self, xwm: XwmId, window: X11Surface);
     /// Window was unmapped.
     fn unmapped_window(&mut self, xwm: XwmId, window: X11Surface);
-    /// Window was destroyed
+    /// Window was destroyed, or moved from the root into another client's window
     fn destroyed_window(&mut self, xwm: XwmId, window: X11Surface);
 
     /// Window asks to be positioned or sized differently.
@@ -2308,9 +2308,16 @@ where
             xwm.primary.window_destroyed(&n.window, loop_handle);
             xwm.dnd.window_destroyed(&n.window, loop_handle);
 
-            if let Some(pos) = xwm.windows.iter().position(|x| x.window_id() == n.window) {
-                let surface = xwm.windows.remove(pos);
-                surface.handle_destroyed();
+            if let Some(surface) = forget_window(&mut xwm.windows, n.window) {
+                drop(_guard);
+                state.destroyed_window(xwm_id, surface);
+            }
+        }
+        // A window given from the root to another client's, as an icon is to a tray. The root does not
+        // hear of its end, and the server gives its number to a later window. Our own moves into a
+        // frame are in `sequences_to_ignore`.
+        Event::ReparentNotify(n) if n.event == xwm.screen.root && n.parent != xwm.screen.root => {
+            if let Some(surface) = forget_window(&mut xwm.windows, n.window) {
                 drop(_guard);
                 state.destroyed_window(xwm_id, surface);
             }
@@ -3307,6 +3314,14 @@ pub(crate) fn x_geometry(rect: Rectangle<i32, Logical>, client_scale: f64) -> Re
         (pos(rect.loc.x), pos(rect.loc.y)).into(),
         (len(rect.size.w), len(rect.size.h)).into(),
     )
+}
+
+/// Takes out `window`, which was destroyed or is no longer the window manager's.
+fn forget_window(windows: &mut Vec<X11Surface>, window: X11Window) -> Option<X11Surface> {
+    let pos = windows.iter().position(|x| x.window_id() == window)?;
+    let surface = windows.remove(pos);
+    surface.handle_destroyed();
+    Some(surface)
 }
 
 fn send_configure_notify(
