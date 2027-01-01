@@ -5,7 +5,7 @@ use x11rb::{
     connection::Connection as _,
     errors::ReplyOrIdError,
     protocol::{
-        shape::SK,
+        shape::{ConnectionExt as _, SK, SO},
         xfixes::{ConnectionExt as _, FetchRegionReply},
         xproto::Rectangle as XRectangle,
     },
@@ -65,7 +65,24 @@ impl X11Surface {
         if changed {
             state.show_shape();
         }
+        drop(state);
+        self.shape_frame()?;
         Ok(changed)
+    }
+
+    /// Xwayland itself looks for the window under the pointer, and a frame without the shape of its
+    /// window would be found in the holes.
+    pub(super) fn shape_frame(&self) -> Result<(), ConnectionError> {
+        let state = self.state.lock().unwrap();
+        if let (Some(frame), Some(conn)) = (state.mapped_onto, self.conn.upgrade()) {
+            let (set, kind) = (SO::SET, SK::BOUNDING);
+            match state.shape {
+                Some(_) => conn.shape_combine(set, kind, kind, frame, 0, 0, self.window_id())?,
+                // A window without a shape would give its size of now.
+                None => conn.shape_mask(set, kind, frame, 0, 0, x11rb::NONE)?,
+            };
+        }
+        Ok(())
     }
 }
 

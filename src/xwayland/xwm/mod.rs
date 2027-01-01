@@ -2022,6 +2022,7 @@ where
                     }
 
                     surface.state.lock().unwrap().mapped_onto = Some(frame_win);
+                    surface.shape_frame()?;
 
                     // A MapRequest can only happen when an X11 window does not have the
                     // override-redirect flag set. It's possible for a window to be created as
