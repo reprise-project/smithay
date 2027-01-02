@@ -688,7 +688,8 @@ pub struct X11Wm {
     randr_primary: u32,
 
     pub(crate) unpaired_surfaces: HashMap<u64, X11Window>,
-    sequences_to_ignore: BinaryHeap<Reverse<u16>>,
+    /// Our requests whose events are skipped, each with the window it changes.
+    sequences_to_ignore: BinaryHeap<Reverse<(u16, X11Window)>>,
     colormaps: RefCell<HashMap<Visualid, Colormap>>,
 
     // selections
@@ -1893,14 +1894,14 @@ where
     let mut should_ignore = false;
     if let Some(seqno) = event.wire_sequence_number() {
         // Check sequences_to_ignore and remove entries with old (=smaller) numbers.
-        while let Some(&Reverse(to_ignore)) = xwm.sequences_to_ignore.peek() {
+        while let Some(&Reverse((to_ignore, window))) = xwm.sequences_to_ignore.peek() {
             // Sequence numbers can wrap around, so we cannot simply check for
             // "to_ignore <= seqno". This is equivalent to "to_ignore - seqno <= 0", which is what we
             // check instead. Since sequence numbers are unsigned, we need a trick: We decide
             // that values from [MAX/2, MAX] count as "<= 0" and the rest doesn't.
             if to_ignore.wrapping_sub(seqno) <= u16::MAX / 2 {
-                // If the two sequence numbers are equal, this event should be ignored.
-                should_ignore = to_ignore == seqno;
+                // With the same number, what the request did to its window is ignored.
+                should_ignore = to_ignore == seqno && is_change_of(&event, window);
                 break;
             }
             xwm.sequences_to_ignore.pop();
@@ -2037,9 +2038,9 @@ where
                         // server is grabbed so that it does not handle other clients
                         // in-between, which could cause other events to get the same sequence number.
                         xwm.sequences_to_ignore
-                            .push(Reverse(cookie1.sequence_number() as u16));
+                            .push(Reverse((cookie1.sequence_number() as u16, frame_win)));
                         xwm.sequences_to_ignore
-                            .push(Reverse(cookie2.sequence_number() as u16));
+                            .push(Reverse((cookie2.sequence_number() as u16, win)));
                     }
 
                     surface.state.lock().unwrap().mapped_onto = Some(frame_win);
@@ -2275,7 +2276,7 @@ where
                         // honor the request and unmap before reparenting, to make sure it does not remap after reparent
                         let cookie = conn.unmap_window(n.window)?;
                         xwm.sequences_to_ignore
-                            .push(Reverse(cookie.sequence_number() as u16));
+                            .push(Reverse((cookie.sequence_number() as u16, n.window)));
 
                         let at = x_geometry(state.last_configure, xwm.client_scale.load(Ordering::Acquire));
                         conn.reparent_window(n.window, xwm.screen.root, at.loc.x as i16, at.loc.y as i16)?;
@@ -3316,6 +3317,17 @@ pub(crate) fn x_geometry(rect: Rectangle<i32, Logical>, client_scale: f64) -> Re
     )
 }
 
+/// Whether `event` is what one of our `sequences_to_ignore` does to its `window`. Another one under
+/// its number is a client's end: the server closes a lost connection also during a grab.
+fn is_change_of(event: &Event, window: X11Window) -> bool {
+    match event {
+        Event::CreateNotify(n) => n.window == window,
+        Event::ReparentNotify(n) => n.window == window,
+        Event::UnmapNotify(n) => n.window == window,
+        _ => false,
+    }
+}
+
 /// Takes out `window`, which was destroyed or is no longer the window manager's.
 fn forget_window(windows: &mut Vec<X11Surface>, window: X11Window) -> Option<X11Surface> {
     let pos = windows.iter().position(|x| x.window_id() == window)?;
@@ -3385,6 +3397,9 @@ fn atom_from_mime(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use x11rb::protocol::xproto::{
+        CreateNotifyEvent, DestroyNotifyEvent, ReparentNotifyEvent, UnmapNotifyEvent,
+    };
 
     #[test]
     fn x_geometry_saturates_after_the_client_scale() {
@@ -3402,6 +3417,45 @@ mod tests {
             x(rect(i32::MAX, i32::MIN, i32::MAX, 0), 1.),
             rect(32767, -32768, 65535, 1)
         );
+    }
+
+    #[test]
+    fn only_what_our_request_does_to_its_window_is_skipped() {
+        let (ours, other) = (7, 8);
+        let created = |window| {
+            Event::CreateNotify(CreateNotifyEvent {
+                window,
+                ..Default::default()
+            })
+        };
+        let moved = |window| {
+            Event::ReparentNotify(ReparentNotifyEvent {
+                window,
+                ..Default::default()
+            })
+        };
+        let hidden = |window| {
+            Event::UnmapNotify(UnmapNotifyEvent {
+                window,
+                ..Default::default()
+            })
+        };
+        let ended = |window| {
+            Event::DestroyNotify(DestroyNotifyEvent {
+                window,
+                ..Default::default()
+            })
+        };
+        for (event, skipped) in [
+            (created(ours), true),
+            (moved(ours), true),
+            (hidden(ours), true),
+            (hidden(other), false),
+            (ended(ours), false),
+            (ended(other), false),
+        ] {
+            assert_eq!(is_change_of(&event, ours), skipped, "{event:?}");
+        }
     }
 
     #[test]
