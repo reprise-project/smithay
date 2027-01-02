@@ -185,6 +185,8 @@ pub(crate) struct SharedSurfaceState {
     normal_hints: Option<WmSizeHints>,
     transient_for: Option<X11Window>,
     pub(super) net_state: HashSet<Atom>,
+    /// Hidden by [`X11Surface::set_unseen`].
+    unseen: bool,
     motif_hints: MwmHints,
     window_type: Vec<Atom>,
     pub(crate) opacity: Option<u32>,
@@ -397,6 +399,7 @@ impl X11Surface {
                 normal_hints: None,
                 transient_for: None,
                 net_state: HashSet::new(),
+                unseen: false,
                 motif_hints: MwmHints::default(),
                 window_type: Vec::new(),
                 opacity: None,
@@ -1262,13 +1265,10 @@ impl X11Surface {
             .contains(&self.atoms._NET_WM_STATE_FULLSCREEN)
     }
 
-    /// Returns if the window is in the hidden state
+    /// Returns if the window is in the hidden state, which [`Self::set_unseen`] does not enter
     pub fn is_hidden(&self) -> bool {
-        self.state
-            .lock()
-            .unwrap()
-            .net_state
-            .contains(&self.atoms._NET_WM_STATE_HIDDEN)
+        let state = self.state.lock().unwrap();
+        !state.unseen && state.net_state.contains(&self.atoms._NET_WM_STATE_HIDDEN)
     }
 
     /// Returns if the window is in the activated state
@@ -1415,6 +1415,7 @@ impl X11Surface {
             self.state.lock().unwrap().comes_back_until =
                 (!suspended && only_asked).then(|| Instant::now() + RESTORE_TIMEOUT);
         }
+        self.state.lock().unwrap().unseen = false;
         if suspended {
             self.change_net_state(&[self.atoms._NET_WM_STATE_HIDDEN], &[])?;
         } else {
@@ -1435,9 +1436,22 @@ impl X11Surface {
                     self.atoms.WM_STATE,
                     &[wm_state, 0 /*WINDOW_NONE*/],
                 )?;
+                // Back from minimized, it goes out with the focus.
+                if suspended {
+                    conn.flush()?;
+                }
             }
         }
         Ok(())
+    }
+
+    /// Tells the client to stop rendering, but not that its window is minimized.
+    ///
+    /// `WM_STATE` stays normal: Wine takes a window back from iconic for the active one, also
+    /// behind another. [`Self::set_hidden`] ends it.
+    pub fn set_unseen(&self) -> Result<(), ConnectionError> {
+        self.state.lock().unwrap().unseen = true;
+        self.change_net_state(&[self.atoms._NET_WM_STATE_HIDDEN], &[])
     }
 
     /// Sets the window as activated or not.
